@@ -606,3 +606,235 @@ static void addSymbol(char **tok, int fileLine) {
     s->next = symbolTable.buckets[h];
     symbolTable.buckets[h] = s;
 }
+static void addFunction(const char *name, const char *returnType, const char *line,
+                        int fileLine) {
+    FuncSymbol *f = xmalloc(sizeof(FuncSymbol));
+    unsigned h;
+
+    memset(f, 0, sizeof *f);
+    pushPointer((void ***)&funcRows, &funcCount, &funcCapacity, f);
+    copyName(f->name, sizeof f->name, name, fileLine);
+    copyName(f->returnType, sizeof f->returnType, returnType, fileLine);
+    if (strcmp(f->returnType, "khali") != 0 && scalarFromName(f->returnType) < 0) {
+        fatal("line %d of the file has a bad return type", fileLine);
+    }
+    if (findFunction(f->name) != NULL) {
+        fatal("line %d of the file repeats the function '%s'", fileLine, f->name);
+    }
+    f->declLine = parseCount(line, fileLine);
+    h = hashName(f->name);
+    f->next = funcTable.buckets[h];
+    funcTable.buckets[h] = f;
+}
+
+static StructSymbol *addStruct(const char *name, int fileLine) {
+    StructSymbol *st = xmalloc(sizeof(StructSymbol));
+    unsigned h;
+
+    memset(st, 0, sizeof *st);
+    pushPointer((void ***)&structRows, &structCount, &structCapacity, st);
+    copyName(st->name, sizeof st->name, name, fileLine);
+    if (findStruct(st->name) != NULL) {
+        fatal("line %d of the file repeats the struct '%s'", fileLine, st->name);
+    }
+    h = hashName(st->name);
+    st->next = structTable.buckets[h];
+    structTable.buckets[h] = st;
+    return st;
+}
+
+/* Reads the tables and returns the number of semantic errors the file reports. */
+static int readSymbols(const char *path) {
+    enum { HEADER, SYMBOLS, BETWEEN, FUNC_HEADER, FUNCTIONS, STRUCTS } section = HEADER;
+    FILE *f = fopen(path, "r");
+    StructSymbol *st = NULL;
+    char *buffer = NULL;
+    size_t capacity = 0, length = 0;
+    int fileLine = 0, errors = -1;
+
+    if (f == NULL) {
+        fprintf(stderr, "icg: cannot open '%s' (run the semantic analyzer first)\n", path);
+        exit(2);
+    }
+    inputPath = path;
+
+    while (errors < 0 && readLine(f, &buffer, &capacity, &length)) {
+        char *tok[41];
+        int n;
+
+        fileLine++;
+        if (memchr(buffer, '\0', length) != NULL) {
+            fatal("line %d of the file contains a NUL byte", fileLine);
+        }
+        if (section != HEADER && strcmp(buffer, "--") == 0) {
+            section = BETWEEN;
+            st = NULL;
+            continue;
+        }
+        switch (section) {
+            case HEADER:
+                n = splitTokens(buffer, tok, 8);
+                if (n != 8 || strcmp(tok[0], "NAME") != 0) {
+                    fatal("the file does not start with the symbol table header");
+                }
+                section = SYMBOLS;
+                break;
+            case SYMBOLS:
+                if (splitTokens(buffer, tok, 8) != 8) {
+                    fatal("line %d of the file is not a symbol row", fileLine);
+                }
+                addSymbol(tok, fileLine);
+                break;
+            case BETWEEN:
+                if (strcmp(buffer, "FUNCTIONS") == 0) {
+                    section = FUNC_HEADER;
+                } else if (strcmp(buffer, "STRUCTS") == 0) {
+                    section = STRUCTS;
+                } else if (strncmp(buffer, "ERRORS: ", 8) == 0) {
+                    errors = parseCount(buffer + 8, fileLine);
+                } else {
+                    fatal("line %d of the file starts an unknown section", fileLine);
+                }
+                break;
+            case FUNC_HEADER:
+                section = FUNCTIONS;
+                break;
+            case FUNCTIONS:
+                n = splitTokens(buffer, tok, 40);
+                if (n < 4 || n > 40) {
+                    fatal("line %d of the file is not a function row", fileLine);
+                }
+                addFunction(tok[0], tok[1], tok[n - 1], fileLine);
+                break;
+            case STRUCTS:
+                if (buffer[0] == '\0' || buffer[0] == '(') {
+                    break;      /* blank line or padding note */
+                }
+                n = splitTokens(buffer, tok, 40);
+                if (n == 7 && strcmp(tok[0], "STRUCT") == 0) {
+                    st = addStruct(tok[1], fileLine);
+                } else if (n == 4 && st != NULL && strcmp(tok[0], "MEMBER") == 0 &&
+                           strcmp(tok[1], "TYPE") == 0) {
+                    break;      /* member header */
+                } else if (n == 4 && st != NULL && st->memberCount < MAX_MEMBERS &&
+                           scalarFromName(tok[1]) >= 0) {
+                    Member *m = &st->members[st->memberCount++];
+                    copyName(m->name, sizeof m->name, tok[0], fileLine);
+                    copyName(m->type, sizeof m->type, tok[1], fileLine);
+                    m->sizeBytes = parseCount(tok[2], fileLine);
+                    m->offset = parseCount(tok[3], fileLine);
+                } else {
+                    fatal("line %d of the file is not part of a struct layout", fileLine);
+                }
+                break;
+        }
+    }
+    if (ferror(f)) {
+        fprintf(stderr, "icg: cannot read '%s'\n", path);
+        exit(2);
+    }
+    fclose(f);
+    free(buffer);
+    if (errors < 0) {
+        fatal("the file has no ERRORS line");
+    }
+    return errors;
+}
+
+/* ==================== Three-address code (section 3.7) ==================== */
+
+#define NO_TYPE TY_ERROR   /* for instructions that have no result type */
+
+typedef struct {
+    char op[12];       /* +, -, *, /, %, =, []=, =[], ., .=, goto, ifFalse, label,
+                          print, read, param, call, return */
+    char relop[3];     /* only for ifFalse: <, >, <=, >=, ==, != */
+    char arg1[80];
+    char arg2[80];
+    char result[80];
+    char type[8];      /* type of the result (int32, real, ...) */
+} Quad;
+
+typedef struct { Quad *code; int count, capacity; } QuadList;
+
+/* An address: a variable name, a constant or a temporary, with its type. */
+typedef struct {
+    char text[80];
+    Ty   type;
+} Operand;
+
+typedef struct { char name[16]; Ty type; } TempInfo;
+typedef struct { char name[32]; int line; } GlobalUse;
+
+static QuadList quads = { NULL, 0, 0 };
+static int tempCount = 0, labelCount = 0;
+static TempInfo *temps = NULL;
+static int tempTotal = 0, tempCapacity = 0;
+
+/* Loop-exit label stack: the label each 'nikal' jumps to. */
+static char (*exitLabels)[16] = NULL;
+static int exitDepth = 0, exitCapacity = 0;
+
+/* Current-function pointer and the local names declared so far in it. */
+static const FuncSymbol *currentFunc = NULL;
+static char (*localNames)[32] = NULL;
+static int localCount = 0, localCapacity = 0;
+static GlobalUse *globalUses = NULL;
+static int globalUseCount = 0, globalUseCapacity = 0;
+
+/* Operands of the calls being built; nested calls share the stack. */
+static Operand *argStack = NULL;
+static int argCount = 0, argCapacity = 0;
+
+static void *grow(void *items, int count, int *capacity, size_t itemSize) {
+    if (count == *capacity) {
+        *capacity = *capacity ? *capacity * 2 : 32;
+        items = xrealloc(items, (size_t)*capacity * itemSize);
+    }
+    return items;
+}
+
+static void emit(const char *op, const char *relop, const char *arg1,
+                 const char *arg2, const char *result, Ty type) {
+    Quad *q;
+    quads.code = grow(quads.code, quads.count, &quads.capacity, sizeof(Quad));
+    q = &quads.code[quads.count++];
+    snprintf(q->op, sizeof q->op, "%s", op);
+    snprintf(q->relop, sizeof q->relop, "%s", relop);
+    snprintf(q->arg1, sizeof q->arg1, "%s", arg1);
+    snprintf(q->arg2, sizeof q->arg2, "%s", arg2);
+    snprintf(q->result, sizeof q->result, "%s", result);
+    snprintf(q->type, sizeof q->type, "%s", type == NO_TYPE ? "" : TY_NAMES[type]);
+}
+
+static void emitLabel(const char *label) {
+    emit("label", "", "", "", label, NO_TYPE);
+}
+
+/* t1, t2, ...: a number is skipped when a variable or function already has
+ * that name, so a temporary never clashes with a name in the program. */
+static void newTemp(Ty type, char *out) {
+    do {
+        snprintf(out, 16, "t%d", ++tempCount);
+    } while (isVariableName(out) || findFunction(out) != NULL);
+    temps = grow(temps, tempTotal, &tempCapacity, sizeof(TempInfo));
+    snprintf(temps[tempTotal].name, sizeof temps[0].name, "%s", out);
+    temps[tempTotal].type = type;
+    tempTotal++;
+}
+
+/* L1, L2, ...: a number is skipped when a function has that name, because
+ * labels and function entries are written the same way. */
+static void newLabel(char *out) {
+    do {
+        snprintf(out, 16, "L%d", ++labelCount);
+    } while (findFunction(out) != NULL);
+}
+
+static int isDeclaredLocal(const char *name) {
+    int i;
+    for (i = 0; i < localCount; i++) {
+        if (strcmp(localNames[i], name) == 0) return 1;
+    }
+    return 0;
+}
