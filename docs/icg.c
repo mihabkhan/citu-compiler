@@ -117,3 +117,278 @@ static void astFreeAll(void) {
     allNodes = NULL;
     nodeCount = nodeCapacity = 0;
 }
+
+
+
+
+/* ==================== Reading prog.ast (section 4.2) ==================== */
+
+/* Reads one line of any length into *buffer. Returns 0 at end of file. */
+static int readLine(FILE *f, char **buffer, size_t *capacity, size_t *length) {
+    int c;
+    size_t n = 0;
+
+    while ((c = fgetc(f)) != EOF && c != '\n') {
+        if (n + 1 >= *capacity) {
+            *capacity = *capacity ? *capacity * 2 : 256;
+            *buffer = xrealloc(*buffer, *capacity);
+        }
+        (*buffer)[n++] = (char)c;
+    }
+    if (c == EOF && n == 0) {
+        return 0;
+    }
+    if (*buffer == NULL) {
+        *capacity = 256;
+        *buffer = xmalloc(*capacity);
+    }
+    if (n > 0 && (*buffer)[n - 1] == '\r') {
+        n--;
+    }
+    (*buffer)[n] = '\0';
+    *length = n;
+    return 1;
+}
+
+/* Removes a trailing "(line N)" from text and returns N, or 0 if absent. */
+static int takeLineSuffix(char *text) {
+    size_t len = strlen(text);
+    char *found = NULL;
+    char *p;
+    size_t digitCount;
+
+    if (len == 0 || text[len - 1] != ')') {
+        return 0;
+    }
+    for (p = strstr(text, "(line "); p != NULL; p = strstr(p + 1, "(line ")) {
+        found = p;
+    }
+    if (found == NULL || (found != text && found[-1] != ' ')) {
+        return 0;
+    }
+    digitCount = (size_t)(text + len - 1 - (found + 6));
+    if (digitCount == 0 || digitCount > 9 ||
+        strspn(found + 6, "0123456789") != digitCount) {
+        return 0;
+    }
+    len = (size_t)atoi(found + 6);
+    if (len == 0) {
+        return 0;
+    }
+    if (found != text) {
+        found--;
+    }
+    *found = '\0';
+    return (int)len;
+}
+
+static int kindFromName(const char *name) {
+    int i;
+    for (i = 0; i < NODE_KIND_COUNT; i++) {
+        if (strcmp(KIND_NAMES[i], name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Builds the tree from the indented text form: two spaces per level. A node
+ * without "(line N)" takes the line number of its parent. */
+static ASTNode *readTree(const char *path) {
+    FILE *f = fopen(path, "r");
+    ASTNode **stack = NULL;
+    int stackCapacity = 0;
+    int lastDepth = -1;
+    ASTNode *root = NULL;
+    char *buffer = NULL;
+    size_t capacity = 0, length = 0;
+    int fileLine = 0;
+
+    if (f == NULL) {
+        fprintf(stderr, "icg: cannot open '%s'\n", path);
+        exit(2);
+    }
+
+    while (readLine(f, &buffer, &capacity, &length)) {
+        size_t indent;
+        int depth, kind, line;
+        char *text, *rest, *space;
+        ASTNode *node;
+
+        fileLine++;
+        if (memchr(buffer, '\0', length) != NULL) {
+            fatal("line %d of the file contains a NUL byte", fileLine);
+        }
+        if (length == 0) {
+            continue;
+        }
+        indent = strspn(buffer, " ");
+        if (indent % 2 != 0 || indent / 2 > MAX_TREE_DEPTH) {
+            fatal("line %d of the file has a bad indentation", fileLine);
+        }
+        depth = (int)(indent / 2);
+        if ((root == NULL && depth != 0) ||
+            (root != NULL && (depth == 0 || depth > lastDepth + 1))) {
+            fatal("line %d of the file has a bad indentation", fileLine);
+        }
+
+        text = buffer + indent;
+        space = strchr(text, ' ');
+        rest = "";
+        if (space != NULL) {
+            *space = '\0';
+            rest = space + 1;
+        }
+        kind = kindFromName(text);
+        if (kind < 0) {
+            fatal("line %d of the file has the unknown node type '%.40s'",
+                  fileLine, text);
+        }
+        line = takeLineSuffix(rest);
+        if (strlen(rest) >= sizeof root->value) {
+            fatal("line %d of the file has a value that is too long", fileLine);
+        }
+        if (line == 0) {
+            line = depth > 0 ? stack[depth - 1]->line : 1;
+        }
+
+        node = astNew((NodeType)kind, rest, line);
+        if (root == NULL) {
+            if (kind != N_PROGRAM) {
+                fatal("the tree must start with a PROGRAM node");
+            }
+            root = node;
+        } else {
+            ASTNode *parent = stack[depth - 1];
+            if (kind == N_PROGRAM) {
+                fatal("line %d of the file has a second PROGRAM node", fileLine);
+            }
+            if (kind == N_ELSE) {
+                if (parent->kind != N_IF || parent->elseBody != NULL) {
+                    fatal("line %d of the file has an ELSE outside an IF", fileLine);
+                }
+                parent->elseBody = node;
+            } else {
+                if (parent->elseBody != NULL) {
+                    fatal("line %d of the file comes after the ELSE of its IF", fileLine);
+                }
+                astAddChild(parent, node);
+            }
+        }
+
+        if (depth >= stackCapacity) {
+            stackCapacity = stackCapacity ? stackCapacity * 2 : 64;
+            if (stackCapacity <= depth) {
+                stackCapacity = depth + 1;
+            }
+            stack = xrealloc(stack, (size_t)stackCapacity * sizeof(ASTNode *));
+        }
+        stack[depth] = node;
+        lastDepth = depth;
+    }
+
+    if (ferror(f)) {
+        fprintf(stderr, "icg: cannot read '%s'\n", path);
+        exit(2);
+    }
+    fclose(f);
+    free(buffer);
+    free(stack);
+    if (root == NULL) {
+        fatal("the file is empty");
+    }
+    return root;
+}
+
+/* ---------- shape checks for nodes read from the file ---------- */
+
+static void expectChildren(const ASTNode *n, int minimum, int maximum) {
+    if (n->childCount < minimum || n->childCount > maximum) {
+        fatal("%s node near source line %d has %d children",
+              KIND_NAMES[n->kind], n->line, n->childCount);
+    }
+}
+
+/* Checks that text is an identifier: [a-zA-Z_][a-zA-Z0-9_]*, at most 31. */
+static void checkName(const char *text, const ASTNode *n) {
+    size_t i, len = strlen(text);
+    int ok = len >= 1 && len <= MAX_NAME;
+
+    for (i = 0; ok && i < len; i++) {
+        char c = text[i];
+        int letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+        int digit = c >= '0' && c <= '9';
+        ok = letter || (digit && i > 0);
+    }
+    if (!ok) {
+        fatal("%s node near source line %d has the bad name '%.40s'",
+              KIND_NAMES[n->kind], n->line, text);
+    }
+}
+
+/* Splits text at single spaces into at most max words of < 128 characters.
+ * Returns the number of words, or -1 if there are more than max. */
+static int splitWords(const char *text, char words[][128], int max) {
+    int count = 0;
+    const char *start = text;
+
+    for (;;) {
+        const char *end = strchr(start, ' ');
+        size_t n = end ? (size_t)(end - start) : strlen(start);
+        if (count == max) {
+            return -1;
+        }
+        memcpy(words[count], start, n);
+        words[count][n] = '\0';
+        count++;
+        if (end == NULL) {
+            return count;
+        }
+        start = end + 1;
+    }
+}
+
+/* ==================== Types (section 2.3, rule 4) ==================== */
+
+typedef enum {
+    TY_INT16, TY_INT32, TY_UINT16, TY_UINT32, TY_REAL, TY_CHAR,
+    TY_KHALI,     /* only the result of calling a khali function */
+    TY_ERROR      /* an error was already reported for this expression */
+} Ty;
+
+static const char *const TY_NAMES[] = {
+    "int16", "int32", "uint16", "uint32", "real", "char", "khali", "error"
+};
+
+/* Returns the scalar type with this name, or -1. */
+static int scalarFromName(const char *name) {
+    int i;
+    for (i = TY_INT16; i <= TY_CHAR; i++) {
+        if (strcmp(TY_NAMES[i], name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int isUnsignedType(Ty t) {
+    return t == TY_UINT16 || t == TY_UINT32;
+}
+
+static int typeBytes(Ty t) {
+    switch (t) {
+        case TY_CHAR:   return 1;
+        case TY_INT16:
+        case TY_UINT16: return 2;
+        default:        return 4;
+    }
+}
+
+/* Result type of an arithmetic operation. Integer types give the wider type;
+ * for two types of the same width, the unsigned one wins. Any real gives real. */
+static Ty widerType(Ty a, Ty b) {
+    if (a == TY_ERROR || b == TY_ERROR) return TY_ERROR;
+    if (a == TY_REAL || b == TY_REAL)   return TY_REAL;
+    if (typeBytes(a) != typeBytes(b))   return typeBytes(a) > typeBytes(b) ? a : b;
+    return isUnsignedType(a) ? a : b;
+}
