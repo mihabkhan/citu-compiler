@@ -392,3 +392,217 @@ static Ty widerType(Ty a, Ty b) {
     if (typeBytes(a) != typeBytes(b))   return typeBytes(a) > typeBytes(b) ? a : b;
     return isUnsignedType(a) ? a : b;
 }
+/* ==================== Tables (sections 3.3 to 3.5) ==================== */
+
+typedef enum { K_VARIABLE, K_ARRAY, K_PARAM, K_STRUCTVAR } SymKind;
+static const char *const SYMKIND_NAMES[] = { "VARIABLE", "ARRAY", "PARAM", "STRUCTVAR" };
+
+typedef struct Symbol {
+    char    name[32];
+    char    type[32];     /* int16, int32, uint16, uint32, real, char, or a struct name */
+    SymKind kind;
+    int     arraySize;    /* 0 for scalars */
+    int     sizeBytes;
+    int     offset;       /* global: data segment offset; local: frame offset */
+    char    scope[32];    /* "global" or the function name */
+    int     declLine;
+    struct Symbol *next;  /* chaining */
+} Symbol;
+
+typedef struct { Symbol *buckets[BUCKETS]; } SymbolTable;
+
+typedef struct { char name[32]; char type[8]; } Param;
+
+typedef struct FuncSymbol {
+    char  name[32];
+    char  returnType[8];  /* a type name or "khali" */
+    int   paramCount;
+    Param params[MAX_PARAMS];
+    int   declLine;
+    struct FuncSymbol *next;
+} FuncSymbol;
+
+typedef struct { FuncSymbol *buckets[BUCKETS]; } FuncTable;
+
+typedef struct { char name[32]; char type[8]; int sizeBytes; int offset; } Member;
+
+typedef struct StructSymbol {
+    char   name[32];
+    int    memberCount;
+    Member members[MAX_MEMBERS];
+    int    totalBytes;
+    int    declLine;
+    struct StructSymbol *next;
+} StructSymbol;
+
+typedef struct { StructSymbol *buckets[BUCKETS]; } StructTable;
+
+/* hashpjw (Aho, Sethi and Ullman), used with a prime table size of 211. */
+static unsigned hashName(const char *name) {
+    unsigned h = 0, g;
+    for (; *name != '\0'; name++) {
+        h = (h << 4) + (unsigned char)*name;
+        g = h & 0xF0000000u;
+        if (g != 0) {
+            h ^= g >> 24;
+            h ^= g;
+        }
+    }
+    return h % BUCKETS;
+}
+
+/* ==================== Compile errors (section 3.8) ==================== */
+
+typedef struct {
+    int  line, column;
+    char phase[10];
+    char msg[128];
+} CompileError;
+
+static CompileError *errorList = NULL;
+static int errorTotal = 0;
+static int errorCapacity = 0;
+
+static void icgError(int line, const char *fmt, ...) PRINTF_LIKE(2, 3);
+static void icgError(int line, const char *fmt, ...) {
+    CompileError *e;
+    va_list args;
+    if (errorTotal == errorCapacity) {
+        errorCapacity = errorCapacity ? errorCapacity * 2 : 16;
+        errorList = xrealloc(errorList, (size_t)errorCapacity * sizeof(CompileError));
+    }
+    e = &errorList[errorTotal++];
+    e->line = line;
+    e->column = 0;
+    snprintf(e->phase, sizeof e->phase, "ICG");
+    va_start(args, fmt);
+    vsnprintf(e->msg, sizeof e->msg, fmt, args);
+    va_end(args);
+}
+
+/* prog.ast and prog.sym disagree: they come from different runs. */
+static void mismatch(const char *fmt, ...) PRINTF_LIKE(1, 2);
+static void mismatch(const char *fmt, ...) {
+    va_list args;
+    fprintf(stderr, "icg: the .ast and .sym files do not match "
+                    "(run the parser and semantic analyzer again): ");
+    va_start(args, fmt);
+    vfprintf(stderr, fmt, args);
+    va_end(args);
+    fputc('\n', stderr);
+    exit(2);
+}
+
+/* ==================== Reading prog.sym (section 4.3) ==================== */
+
+static SymbolTable symbolTable;   /* all scopes: a symbol is found by scope and name */
+static FuncTable   funcTable;
+static StructTable structTable;
+
+static Symbol       **symbolRows = NULL;
+static int            symbolCount = 0, symbolCapacity = 0;
+static FuncSymbol   **funcRows = NULL;
+static int            funcCount = 0, funcCapacity = 0;
+static StructSymbol **structRows = NULL;
+static int            structCount = 0, structCapacity = 0;
+
+static Symbol *findSymbol(const char *scope, const char *name) {
+    Symbol *s;
+    for (s = symbolTable.buckets[hashName(name)]; s != NULL; s = s->next) {
+        if (strcmp(s->name, name) == 0 && strcmp(s->scope, scope) == 0) {
+            return s;
+        }
+    }
+    return NULL;
+}
+
+/* True if any variable, in any scope, has this name. */
+static int isVariableName(const char *name) {
+    Symbol *s;
+    for (s = symbolTable.buckets[hashName(name)]; s != NULL; s = s->next) {
+        if (strcmp(s->name, name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static FuncSymbol *findFunction(const char *name) {
+    FuncSymbol *f;
+    for (f = funcTable.buckets[hashName(name)]; f != NULL; f = f->next) {
+        if (strcmp(f->name, name) == 0) {
+            return f;
+        }
+    }
+    return NULL;
+}
+
+static StructSymbol *findStruct(const char *name) {
+    StructSymbol *s;
+    for (s = structTable.buckets[hashName(name)]; s != NULL; s = s->next) {
+        if (strcmp(s->name, name) == 0) {
+            return s;
+        }
+    }
+    return NULL;
+}
+
+/* Splits line at spaces and tabs. Returns the number of tokens, or max + 1
+ * if there are more than max. */
+static int splitTokens(char *line, char **tokens, int max) {
+    int count = 0;
+    char *p = line;
+
+    for (;;) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') return count;
+        if (count == max) return max + 1;
+        tokens[count++] = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t') p++;
+        if (*p != '\0') *p++ = '\0';
+    }
+}
+
+static int parseCount(const char *text, int fileLine) {
+    size_t len = strlen(text);
+    if (len == 0 || len > 9 || strspn(text, "0123456789") != len) {
+        fatal("line %d of the file has the bad number '%.20s'", fileLine, text);
+    }
+    return atoi(text);
+}
+
+static void copyName(char *dest, size_t size, const char *text, int fileLine) {
+    if (text[0] == '\0' || strlen(text) >= size) {
+        fatal("line %d of the file has the bad name '%.40s'", fileLine, text);
+    }
+    snprintf(dest, size, "%s", text);
+}
+
+static void addSymbol(char **tok, int fileLine) {
+    Symbol *s = xmalloc(sizeof(Symbol));
+    int k, found = -1;
+    unsigned h;
+
+    memset(s, 0, sizeof *s);
+    pushPointer((void ***)&symbolRows, &symbolCount, &symbolCapacity, s);
+    copyName(s->name, sizeof s->name, tok[0], fileLine);
+    copyName(s->type, sizeof s->type, tok[1], fileLine);
+    for (k = 0; k < 4; k++) {
+        if (strcmp(tok[2], SYMKIND_NAMES[k]) == 0) found = k;
+    }
+    if (found < 0 || (found != K_STRUCTVAR && scalarFromName(s->type) < 0)) {
+        fatal("line %d of the file has a bad symbol", fileLine);
+    }
+    s->kind = (SymKind)found;
+    s->arraySize = parseCount(tok[3], fileLine);
+    s->sizeBytes = parseCount(tok[4], fileLine);
+    s->offset = parseCount(tok[5], fileLine);
+    copyName(s->scope, sizeof s->scope, tok[6], fileLine);
+    s->declLine = parseCount(tok[7], fileLine);
+    if (findSymbol(s->scope, s->name) != NULL) {
+        fatal("line %d of the file repeats the symbol '%s'", fileLine, s->name);
+    }
+    h = hashName(s->name);
+    s->next = symbolTable.buckets[h];
+    symbolTable.buckets[h] = s;
+}
