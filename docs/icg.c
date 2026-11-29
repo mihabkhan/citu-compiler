@@ -838,3 +838,573 @@ static int isDeclaredLocal(const char *name) {
     }
     return 0;
 }
+/* A local becomes visible from its declaration on. If the function already
+ * used the global of the same name, both would be written with the same name
+ * in the TAC, so this is reported as an error. */
+static void declareLocal(const char *name, int line) {
+    int i;
+    for (i = 0; i < globalUseCount; i++) {
+        if (strcmp(globalUses[i].name, name) == 0) {
+            icgError(line, "'%s' uses the global '%s' on line %d before declaring a local '%s'; rename the local",
+                     currentFunc->name, name, globalUses[i].line, name);
+        }
+    }
+    localNames = grow(localNames, localCount, &localCapacity, sizeof localNames[0]);
+    snprintf(localNames[localCount++], sizeof localNames[0], "%s", name);
+}
+
+static Symbol *lookupVariable(const char *name, int line) {
+    Symbol *s;
+    if (currentFunc != NULL && isDeclaredLocal(name)) {
+        s = findSymbol(currentFunc->name, name);
+    } else {
+        s = findSymbol("global", name);
+        if (currentFunc != NULL && s != NULL) {
+            int i, seen = 0;
+            for (i = 0; i < globalUseCount; i++) {
+                seen |= strcmp(globalUses[i].name, name) == 0;
+            }
+            if (!seen) {
+                globalUses = grow(globalUses, globalUseCount, &globalUseCapacity, sizeof(GlobalUse));
+                snprintf(globalUses[globalUseCount].name, sizeof globalUses[0].name, "%s", name);
+                globalUses[globalUseCount].line = line;
+                globalUseCount++;
+            }
+        }
+    }
+    if (s == NULL) {
+        mismatch("'%s' near source line %d is not in the symbol table", name, line);
+    }
+    return s;
+}
+
+static Ty symbolType(const Symbol *s) {
+    int t = scalarFromName(s->type);
+    if (t < 0) {
+        mismatch("'%s' does not have a scalar type", s->name);
+    }
+    return (Ty)t;
+}
+
+/* Splits the MEMBER value "v.f" and returns the member's type. */
+static Ty memberParts(const ASTNode *n, char *variable, const char **field, Symbol **sym) {
+    const char *dot = strchr(n->value, '.');
+    StructSymbol *st;
+    int i;
+
+    expectChildren(n, 0, 0);
+    if (dot == NULL || (size_t)(dot - n->value) > MAX_NAME) {
+        fatal("MEMBER node near source line %d has the bad value '%.40s'", n->line, n->value);
+    }
+    memcpy(variable, n->value, (size_t)(dot - n->value));
+    variable[dot - n->value] = '\0';
+    *field = dot + 1;
+    checkName(variable, n);
+    checkName(*field, n);
+
+    *sym = lookupVariable(variable, n->line);
+    st = (*sym)->kind == K_STRUCTVAR ? findStruct((*sym)->type) : NULL;
+    for (i = 0; st != NULL && i < st->memberCount; i++) {
+        if (strcmp(st->members[i].name, *field) == 0) {
+            return scalarFromName(st->members[i].type) < 0 ? TY_INT32
+                   : (Ty)scalarFromName(st->members[i].type);
+        }
+    }
+    mismatch("'%s' near source line %d is not a struct member", n->value, n->line);
+    return TY_ERROR;
+}
+
+static Symbol *arraySymbol(const ASTNode *n) {
+    Symbol *s;
+    expectChildren(n, 1, 1);
+    checkName(n->value, n);
+    s = lookupVariable(n->value, n->line);
+    if (s->kind != K_ARRAY) {
+        mismatch("'%s' near source line %d is not an array", n->value, n->line);
+    }
+    return s;
+}
+
+static Operand genExpr(const ASTNode *n);
+
+/* Literal operand. Integer literals are int32, or uint32 above 2147483647. */
+static Operand literal(const ASTNode *n) {
+    Operand r;
+    const char *p = n->value;
+    size_t len = strlen(p);
+
+    expectChildren(n, 0, 0);
+    if (n->kind == N_INT) {
+        if (len == 0 || strspn(p, "0123456789") != len) {
+            fatal("INT node near source line %d has the bad value '%.40s'", n->line, p);
+        }
+        while (len > 1 && *p == '0') { p++; len--; }   /* compare without leading zeros */
+        if (len > 10 || (len == 10 && strcmp(p, "4294967295") > 0)) {
+            mismatch("the literal %.40s near source line %d is too large", n->value, n->line);
+        }
+        r.type = (len < 10 || strcmp(p, "2147483647") <= 0) ? TY_INT32 : TY_UINT32;
+    } else if (n->kind == N_REAL) {
+        size_t whole = strspn(p, "0123456789");
+        if (whole == 0 || p[whole] != '.' || p[whole + 1] == '\0' ||
+            strspn(p + whole + 1, "0123456789") != strlen(p + whole + 1)) {
+            fatal("REAL node near source line %d has the bad value '%.40s'", n->line, p);
+        }
+        r.type = TY_REAL;
+    } else {
+        if (len != 3 || p[0] != '\'' || p[2] != '\'' || p[1] < 0x20 || p[1] > 0x7E) {
+            fatal("CHAR node near source line %d has the bad value '%.40s'", n->line, p);
+        }
+        r.type = TY_CHAR;
+    }
+    snprintf(r.text, sizeof r.text, "%.79s", n->value);
+    return r;
+}
+
+/* '-' applied (perhaps more than once) to an INT or REAL literal is folded
+ * into one constant, such as -3. Returns 0 for anything else. */
+static int foldNegation(const ASTNode *n, Operand *out) {
+    const ASTNode *p = n;
+    Operand lit;
+    int minus = 0;
+
+    while (p->kind == N_UNARY) {
+        expectChildren(p, 1, 1);
+        if (strcmp(p->value, "-") != 0) {
+            fatal("UNARY node near source line %d has the operator '%.40s'", p->line, p->value);
+        }
+        minus++;
+        p = p->children[0];
+    }
+    if (p->kind != N_INT && p->kind != N_REAL) {
+        return 0;
+    }
+    lit = literal(p);
+    snprintf(out->text, sizeof out->text, "%s%.78s", minus % 2 ? "-" : "", lit.text);
+    out->type = lit.type;
+    if (lit.type == TY_UINT32 && strcmp(lit.text, "2147483648") == 0) {
+        out->type = TY_INT32;    /* -2147483648 fits in int32 (as in the semantic analyzer) */
+    }
+    return 1;
+}
+
+/* call_expr / call_stmt: every argument is evaluated first, then the
+ * param instructions are written, then the call. */
+static Operand genCall(const ASTNode *n, int asValue) {
+    Operand result;
+    FuncSymbol *f;
+    char count[16];
+    int i, base = argCount;
+    Ty ret;
+
+    checkName(n->value, n);
+    f = findFunction(n->value);
+    if (f == NULL) {
+        mismatch("the function '%s' near source line %d is not in the function table",
+                 n->value, n->line);
+    }
+    for (i = 0; i < n->childCount; i++) {
+        Operand arg = genExpr(n->children[i]);
+        argStack = grow(argStack, argCount, &argCapacity, sizeof(Operand));
+        argStack[argCount++] = arg;
+    }
+    for (i = base; i < argCount; i++) {
+        emit("param", "", argStack[i].text, "", "", argStack[i].type);
+    }
+    argCount = base;
+
+    snprintf(count, sizeof count, "%d", n->childCount);
+    ret = strcmp(f->returnType, "khali") == 0 ? TY_KHALI : (Ty)scalarFromName(f->returnType);
+    memset(&result, 0, sizeof result);
+    result.type = ret;
+    if (asValue) {
+        if (ret == TY_KHALI) {
+            mismatch("the khali function '%s' is used as a value near source line %d",
+                     f->name, n->line);
+        }
+        newTemp(ret, result.text);
+        emit("call", "", f->name, count, result.text, ret);
+    } else {
+        emit("call", "", f->name, count, "", ret == TY_KHALI ? NO_TYPE : ret);
+    }
+    return result;
+}
+
+static Operand genExpr(const ASTNode *n) {
+    Operand r;
+    Symbol *s;
+
+    memset(&r, 0, sizeof r);
+    switch (n->kind) {
+        case N_INT:
+        case N_REAL:
+        case N_CHAR:
+            return literal(n);
+
+        case N_IDENT:
+            expectChildren(n, 0, 0);
+            checkName(n->value, n);
+            s = lookupVariable(n->value, n->line);
+            if (s->kind != K_VARIABLE && s->kind != K_PARAM) {
+                mismatch("'%s' near source line %d is not a scalar variable", n->value, n->line);
+            }
+            snprintf(r.text, sizeof r.text, "%s", s->name);
+            r.type = symbolType(s);
+            return r;
+
+        case N_INDEX: {                        /* t = a[i] */
+            Operand index;
+            s = arraySymbol(n);
+            index = genExpr(n->children[0]);
+            r.type = symbolType(s);
+            newTemp(r.type, r.text);
+            emit("=[]", "", s->name, index.text, r.text, r.type);
+            return r;
+        }
+
+        case N_MEMBER: {                       /* t = v.f */
+            char variable[MAX_NAME + 1];
+            const char *field;
+            r.type = memberParts(n, variable, &field, &s);
+            newTemp(r.type, r.text);
+            emit(".", "", variable, field, r.text, r.type);
+            return r;
+        }
+
+        case N_BINOP: {                        /* t = a op b */
+            Operand left, right;
+            expectChildren(n, 2, 2);
+            if (strlen(n->value) != 1 || strchr("+-*/%", n->value[0]) == NULL) {
+                fatal("BINOP node near source line %d has the operator '%.40s'", n->line, n->value);
+            }
+            left = genExpr(n->children[0]);
+            right = genExpr(n->children[1]);
+            r.type = widerType(left.type, right.type);
+            newTemp(r.type, r.text);
+            emit(n->value, "", left.text, right.text, r.text, r.type);
+            return r;
+        }
+
+        case N_UNARY: {                        /* t = 0 - x, or t = -1.0 * x for real */
+            Operand operand;
+            if (foldNegation(n, &r)) {
+                return r;
+            }
+            expectChildren(n, 1, 1);
+            if (strcmp(n->value, "-") != 0) {
+                fatal("UNARY node near source line %d has the operator '%.40s'", n->line, n->value);
+            }
+            operand = genExpr(n->children[0]);
+            r.type = operand.type;
+            newTemp(r.type, r.text);
+            /* There is no unary quad. For real, 0.0 - x would turn -0.0 into
+             * +0.0, but -1.0 * x is exact. */
+            if (r.type == TY_REAL) {
+                emit("*", "", "-1.0", operand.text, r.text, r.type);
+            } else {
+                emit("-", "", "0", operand.text, r.text, r.type);
+            }
+            return r;
+        }
+
+        case N_CALL:
+            return genCall(n, 1);
+
+        default:
+            fatal("%s node near source line %d cannot be part of an expression",
+                  KIND_NAMES[n->kind], n->line);
+    }
+    return r;
+}
+
+/* ifFalse x relop y goto label. The Citu '=' is written '=='. */
+static void genCondition(const ASTNode *n, const char *falseLabel) {
+    static const char *const relops[] = { "=", "!=", "<", ">", "<=", ">=" };
+    Operand left, right;
+    size_t i;
+    int known = 0;
+
+    if (n->kind != N_COND) {
+        fatal("%s node near source line %d is not a condition", KIND_NAMES[n->kind], n->line);
+    }
+    expectChildren(n, 2, 2);
+    for (i = 0; i < sizeof relops / sizeof relops[0]; i++) {
+        known |= strcmp(n->value, relops[i]) == 0;
+    }
+    if (!known) {
+        fatal("COND node near source line %d has the operator '%.40s'", n->line, n->value);
+    }
+    left = genExpr(n->children[0]);
+    right = genExpr(n->children[1]);
+    emit("ifFalse", strcmp(n->value, "=") == 0 ? "==" : n->value, left.text, right.text,
+         falseLabel, widerType(left.type, right.type));
+}
+
+static void genStatement(const ASTNode *n);
+static void genDeclaration(const ASTNode *n);
+
+static void genItems(const ASTNode *parent, int start, int allowDeclarations) {
+    int i;
+    for (i = start; i < parent->childCount; i++) {
+        const ASTNode *c = parent->children[i];
+        if (c->kind == N_DECL && allowDeclarations) {
+            genDeclaration(c);
+        } else {
+            genStatement(c);
+        }
+    }
+}
+
+static void genStatement(const ASTNode *n) {
+    Operand value;
+    Symbol *s;
+    char label1[16], label2[16];
+
+    switch (n->kind) {
+        case N_ASSIGN: {
+            const ASTNode *target;
+            expectChildren(n, 2, 2);
+            target = n->children[0];
+            if (target->kind == N_IDENT) {                 /* x = y */
+                expectChildren(target, 0, 0);
+                checkName(target->value, target);
+                s = lookupVariable(target->value, n->line);
+                if (s->kind != K_VARIABLE && s->kind != K_PARAM) {
+                    mismatch("'%s' near source line %d is not a scalar variable", s->name, n->line);
+                }
+                value = genExpr(n->children[1]);
+                emit("=", "", value.text, "", s->name, symbolType(s));
+            } else if (target->kind == N_INDEX) {          /* a[i] = v */
+                Operand index;
+                s = arraySymbol(target);
+                index = genExpr(target->children[0]);
+                value = genExpr(n->children[1]);
+                emit("[]=", "", index.text, value.text, s->name, symbolType(s));
+            } else if (target->kind == N_MEMBER) {         /* v.f = t */
+                char variable[MAX_NAME + 1];
+                const char *field;
+                Ty t = memberParts(target, variable, &field, &s);
+                value = genExpr(n->children[1]);
+                emit(".=", "", field, value.text, variable, t);
+            } else {
+                fatal("ASSIGN node near source line %d has no variable to assign", n->line);
+            }
+            break;
+        }
+
+        case N_WHILE:
+            expectChildren(n, 1, n->childCount);
+            newLabel(label1);
+            newLabel(label2);
+            emitLabel(label1);
+            genCondition(n->children[0], label2);
+            exitLabels = grow(exitLabels, exitDepth, &exitCapacity, sizeof exitLabels[0]);
+            snprintf(exitLabels[exitDepth++], sizeof exitLabels[0], "%s", label2);
+            genItems(n, 1, 0);
+            exitDepth--;
+            emit("goto", "", "", "", label1, NO_TYPE);
+            emitLabel(label2);
+            break;
+
+        case N_IF:
+            expectChildren(n, 1, n->childCount);
+            newLabel(label1);                  /* where the false case starts */
+            if (n->elseBody != NULL) {
+                newLabel(label2);              /* the end of the whole agar */
+            }
+            genCondition(n->children[0], label1);
+            genItems(n, 1, 0);
+            if (n->elseBody != NULL) {
+                emit("goto", "", "", "", label2, NO_TYPE);
+                emitLabel(label1);
+                genItems(n->elseBody, 0, 0);
+                emitLabel(label2);
+            } else {
+                emitLabel(label1);
+            }
+            break;
+
+        case N_BREAK:
+            expectChildren(n, 0, 0);
+            if (exitDepth == 0) {
+                mismatch("'nikal' near source line %d is outside a loop", n->line);
+            }
+            emit("goto", "", "", "", exitLabels[exitDepth - 1], NO_TYPE);
+            break;
+
+        case N_PRINT:
+            expectChildren(n, 1, 1);
+            value = genExpr(n->children[0]);
+            emit("print", "", value.text, "", "", value.type);
+            break;
+
+        case N_READ: {
+            const ASTNode *target;
+            expectChildren(n, 1, 1);
+            target = n->children[0];
+            if (target->kind == N_IDENT) {                 /* read x */
+                expectChildren(target, 0, 0);
+                checkName(target->value, target);
+                s = lookupVariable(target->value, n->line);
+                if (s->kind != K_VARIABLE && s->kind != K_PARAM) {
+                    mismatch("'%s' near source line %d is not a scalar variable", s->name, n->line);
+                }
+                emit("read", "", s->name, "", "", symbolType(s));
+            } else if (target->kind == N_INDEX) {          /* read t ; a[i] = t */
+                Operand index;
+                char t[16];
+                s = arraySymbol(target);
+                index = genExpr(target->children[0]);
+                newTemp(symbolType(s), t);
+                emit("read", "", t, "", "", symbolType(s));
+                emit("[]=", "", index.text, t, s->name, symbolType(s));
+            } else if (target->kind == N_MEMBER) {         /* read t ; v.f = t */
+                char variable[MAX_NAME + 1], t[16];
+                const char *field;
+                Ty type = memberParts(target, variable, &field, &s);
+                newTemp(type, t);
+                emit("read", "", t, "", "", type);
+                emit(".=", "", field, t, variable, type);
+            } else {
+                fatal("READ node near source line %d has no variable to read", n->line);
+            }
+            break;
+        }
+
+        case N_RETURN:
+            expectChildren(n, 0, 1);
+            if (currentFunc == NULL) {
+                mismatch("'wapas' near source line %d is outside a function", n->line);
+            }
+            if (n->childCount == 1) {
+                value = genExpr(n->children[0]);
+                emit("return", "", value.text, "", "", value.type);
+            } else {
+                emit("return", "", "", "", "", NO_TYPE);
+            }
+            break;
+
+        case N_CALL:
+            genCall(n, 0);
+            break;
+
+        default:
+            fatal("%s node near source line %d is not allowed here",
+                  KIND_NAMES[n->kind], n->line);
+    }
+}
+
+/* Only a scalar declaration with an initialiser produces code: x = value.
+ * The initial value is computed before the new name becomes visible. */
+static void genDeclaration(const ASTNode *n) {
+    char words[3][128];
+    int count = splitWords(n->value, words, 3);
+    char *bracket;
+
+    if (count == 3 && strcmp(words[0], "struct") == 0) {
+        expectChildren(n, 0, 0);
+        checkName(words[2], n);
+        if (currentFunc != NULL) declareLocal(words[2], n->line);
+        return;
+    }
+    if (count != 2 || scalarFromName(words[0]) < 0) {
+        fatal("DECL node near source line %d has the bad value '%.60s'", n->line, n->value);
+    }
+    bracket = strchr(words[1], '[');
+    if (bracket != NULL) {
+        expectChildren(n, 0, 0);
+        *bracket = '\0';
+        checkName(words[1], n);
+        if (currentFunc != NULL) declareLocal(words[1], n->line);
+        return;
+    }
+
+    expectChildren(n, 0, 1);
+    checkName(words[1], n);
+    if (n->childCount == 1) {
+        Operand value = genExpr(n->children[0]);
+        Symbol *s;
+        if (currentFunc != NULL) declareLocal(words[1], n->line);
+        s = lookupVariable(words[1], n->line);
+        emit("=", "", value.text, "", s->name, symbolType(s));
+    } else if (currentFunc != NULL) {
+        declareLocal(words[1], n->line);
+    }
+}
+
+/* True if every path through the statements from start ends in 'wapas'. */
+static int alwaysReturns(const ASTNode *parent, int start) {
+    int i;
+    for (i = start; i < parent->childCount; i++) {
+        const ASTNode *c = parent->children[i];
+        if (c->kind == N_RETURN) {
+            return 1;
+        }
+        if (c->kind == N_IF && c->elseBody != NULL &&
+            alwaysReturns(c, 1) && alwaysReturns(c->elseBody, 0)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* name: ... body ... [return]. A body that can reach its end gets an
+ * implicit return, as a khali function does in section 3.7. */
+static void genFunction(const ASTNode *n) {
+    char words[3][128];
+    int firstBody = 0;
+
+    if (splitWords(n->value, words, 3) != 2) {
+        fatal("FUNC node near source line %d has the bad value '%.60s'", n->line, n->value);
+    }
+    checkName(words[1], n);
+    currentFunc = findFunction(words[1]);
+    if (currentFunc == NULL) {
+        mismatch("the function '%s' is not in the function table", words[1]);
+    }
+    localCount = 0;
+    globalUseCount = 0;
+    exitDepth = 0;
+
+    emitLabel(currentFunc->name);
+    while (firstBody < n->childCount && n->children[firstBody]->kind == N_PARAM) {
+        char pw[2][128];
+        const ASTNode *p = n->children[firstBody];
+        expectChildren(p, 0, 0);
+        if (splitWords(p->value, pw, 2) != 2 || scalarFromName(pw[0]) < 0) {
+            fatal("PARAM node near source line %d has the bad value '%.60s'", p->line, p->value);
+        }
+        checkName(pw[1], p);
+        declareLocal(pw[1], n->line);
+        firstBody++;
+    }
+    genItems(n, firstBody, 1);
+    if (!alwaysReturns(n, firstBody)) {
+        emit("return", "", "", "", "", NO_TYPE);
+    }
+    currentFunc = NULL;
+}
+
+
+/* Functions in source order, then main: with the top-level statements.
+ * main: is written only when the program has functions (section 4.4). */
+static void genProgram(const ASTNode *root) {
+    int i, hasFunctions = 0;
+
+    for (i = 0; i < root->childCount; i++) {
+        if (root->children[i]->kind == N_FUNC) {
+            genFunction(root->children[i]);
+            hasFunctions = 1;
+        }
+    }
+    if (hasFunctions) {
+        emitLabel("main");
+    }
+    for (i = 0; i < root->childCount; i++) {
+        const ASTNode *c = root->children[i];
+        if (c->kind == N_DECL) {
+            genDeclaration(c);
+        } else if (c->kind != N_FUNC && c->kind != N_STRUCT) {
+            genStatement(c);
+        }
+    }
+}
