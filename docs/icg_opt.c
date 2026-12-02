@@ -1440,6 +1440,14 @@ int int32Operand(const char *name) {
     return found;
 }
 
+void makeCopy(Quad *q, const char *value) {
+    char saved[80];
+    snprintf(saved, sizeof saved, "%s", value);
+    strcpy(q->op, "=");
+    strcpy(q->arg1, saved);
+    q->arg2[0] = '\0';
+}
+
 /* ==================== Writing prog.tac (section 4.4) ==================== */
 
 static void writeQuad(FILE *out, const Quad *q) {
