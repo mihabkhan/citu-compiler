@@ -1647,7 +1647,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    optimizeQuads();
+    {
+        int before = quads.count;
+        optimizeQuads();
+        printf("Optimization: %d -> %d instructions\n", before, quads.count);
+    }
     out = fopen(tacPath, "w");
     failed = out == NULL;
     if (!failed) {
