@@ -1412,7 +1412,7 @@ static void genProgram(const ASTNode *root) {
 /* ==================== Phase 4 Part 2: local optimization ==================== */
 /* Only int32 arithmetic is folded: no overflow, unsigned conversions,
  * floating-point rounding changes, or division by zero. */
-int intConstant(const char *s, long long *v) {
+static int intConstant(const char *s, long long *v) {
     char *end;
     const char *p = s;
     if (*p == '-') ++p;
@@ -1420,6 +1420,24 @@ int intConstant(const char *s, long long *v) {
         return 0;
     *v = strtoll(s, &end, 10);
     return !*end && *v >= -2147483648LL && *v <= 2147483647LL;
+}
+
+int int32Operand(const char *name) {
+    int i, found = 0;
+    long long value;
+    if (intConstant(name, &value)) return 1;
+    for (i = 0; i < tempTotal; ++i)
+        if (!strcmp(temps[i].name, name)) return temps[i].type == TY_INT32;
+    /* Names may occur in several scopes: require every match to be int32. */
+    for (i = 0; i < symbolCount; ++i) {
+        Symbol *s = symbolRows[i];
+        if (!strcmp(s->name, name)) {
+            if (strcmp(s->type, "int32") ||
+                (s->kind != K_VARIABLE && s->kind != K_PARAM)) return 0;
+            found = 1;
+        }
+    }
+    return found;
 }
 
 /* ==================== Writing prog.tac (section 4.4) ==================== */
