@@ -1471,6 +1471,9 @@ static void simplifyArithmetic(Quad *q) {
         if (r < -2147483648LL || r > 2147483647LL) return;
         snprintf(value, sizeof value, "%lld", r);
         makeCopy(q, value);
+    } else if (cb && ((b == 0 && (op == '+' || op == '-')) ||
+                      (b == 1 && (op == '*' || op == '/')))) {
+        makeCopy(q, q->arg1);
     }
 }
 
