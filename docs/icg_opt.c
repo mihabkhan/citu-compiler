@@ -1480,8 +1480,14 @@ static void simplifyArithmetic(Quad *q) {
 }
 
 static void optimizeQuads(void) {
-    int i;
+    int i, out = 0;
     for (i = 0; i < quads.count; ++i) simplifyArithmetic(&quads.code[i]);
+    for (i = 0; i < quads.count; ++i) {
+        Quad *q = &quads.code[i];
+        if (!strcmp(q->op, "=") && !strcmp(q->arg1, q->result)) continue;
+        quads.code[out++] = *q;
+    }
+    quads.count = out;
 }
 
 /* ==================== Writing prog.tac (section 4.4) ==================== */
