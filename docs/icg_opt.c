@@ -1485,6 +1485,9 @@ static void optimizeQuads(void) {
     for (i = 0; i < quads.count; ++i) {
         Quad *q = &quads.code[i];
         if (!strcmp(q->op, "=") && !strcmp(q->arg1, q->result)) continue;
+        if (!strcmp(q->op, "goto") && i + 1 < quads.count &&
+            !strcmp(quads.code[i+1].op, "label") &&
+            !strcmp(q->result, quads.code[i+1].result)) continue;
         quads.code[out++] = *q;
     }
     quads.count = out;
