@@ -1474,6 +1474,8 @@ static void simplifyArithmetic(Quad *q) {
     } else if (cb && ((b == 0 && (op == '+' || op == '-')) ||
                       (b == 1 && (op == '*' || op == '/')))) {
         makeCopy(q, q->arg1);
+    } else if (ca && ((a == 0 && op == '+') || (a == 1 && op == '*'))) {
+        makeCopy(q, q->arg2);
     }
 }
 
