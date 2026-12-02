@@ -1422,7 +1422,7 @@ static int intConstant(const char *s, long long *v) {
     return !*end && *v >= -2147483648LL && *v <= 2147483647LL;
 }
 
-int int32Operand(const char *name) {
+static int int32Operand(const char *name) {
     int i, found = 0;
     long long value;
     if (intConstant(name, &value)) return 1;
@@ -1440,12 +1440,43 @@ int int32Operand(const char *name) {
     return found;
 }
 
-void makeCopy(Quad *q, const char *value) {
+static void makeCopy(Quad *q, const char *value) {
     char saved[80];
     snprintf(saved, sizeof saved, "%s", value);
     strcpy(q->op, "=");
     strcpy(q->arg1, saved);
     q->arg2[0] = '\0';
+}
+
+static void simplifyArithmetic(Quad *q) {
+    long long a, b, r;
+    int ca, cb;
+    char value[80];
+    char op = q->op[0];
+    if (strcmp(q->type, "int32") || strlen(q->op) != 1 ||
+        !strchr("+-*/%", op) || !int32Operand(q->arg1) ||
+        !int32Operand(q->arg2)) return;
+    ca = intConstant(q->arg1, &a);
+    cb = intConstant(q->arg2, &b);
+    if (ca && cb) {
+        if ((op == '/' || op == '%') &&
+            (b == 0 || (a == -2147483648LL && b == -1))) return;
+        switch (op) {
+            case '+': r = a + b; break;
+            case '-': r = a - b; break;
+            case '*': r = a * b; break;
+            case '/': r = a / b; break;
+            default: r = a % b; break;
+        }
+        if (r < -2147483648LL || r > 2147483647LL) return;
+        snprintf(value, sizeof value, "%lld", r);
+        makeCopy(q, value);
+    }
+}
+
+static void optimizeQuads(void) {
+    int i;
+    for (i = 0; i < quads.count; ++i) simplifyArithmetic(&quads.code[i]);
 }
 
 /* ==================== Writing prog.tac (section 4.4) ==================== */
@@ -1602,6 +1633,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    optimizeQuads();
     out = fopen(tacPath, "w");
     failed = out == NULL;
     if (!failed) {
