@@ -1409,6 +1409,19 @@ static void genProgram(const ASTNode *root) {
     }
 }
 
+/* ==================== Phase 4 Part 2: local optimization ==================== */
+/* Only int32 arithmetic is folded: no overflow, unsigned conversions,
+ * floating-point rounding changes, or division by zero. */
+int intConstant(const char *s, long long *v) {
+    char *end;
+    const char *p = s;
+    if (*p == '-') ++p;
+    if (!*p || strspn(p, "0123456789") != strlen(p) || strlen(p) > 10)
+        return 0;
+    *v = strtoll(s, &end, 10);
+    return !*end && *v >= -2147483648LL && *v <= 2147483647LL;
+}
+
 /* ==================== Writing prog.tac (section 4.4) ==================== */
 
 static void writeQuad(FILE *out, const Quad *q) {
