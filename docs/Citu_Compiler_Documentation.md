@@ -3,10 +3,12 @@
 CS426 Compiler Construction. Student ID: Bscs23168. Name: Mihab Khan.
 
 This repository contains the lexer, parser, semantic analyzer, intermediate
-code generator and slightly optimized intermediate code generator.
+code generator, slightly optimized intermediate code generator, and two
+additional intermediate code optimizers.
 
-The language and file formats are specified in
-[docs/Citu_Compiler_Documentation.md](docs/Citu_Compiler_Documentation.md).
+The compiler implements lexical analysis, syntax analysis, semantic analysis,
+intermediate code generation and multiple levels of code optimization for
+the Citu programming language.
 
 ## Compiler Phases
 
@@ -15,6 +17,8 @@ The language and file formats are specified in
 - Phase 3: Semantic Analysis
 - Phase 4 (Part 1): Code Gen 1 — Intermediate Code Generation
 - Phase 4 (Part 2): Code Gen 2 — Slightly Optimized Code Generation
+- Phase 5 (Part 1): Optimizer 1 — Local Data-Flow Optimization
+- Phase 5 (Part 2): Optimizer 2 — Control-Flow and Dead Temporary Optimization
 
 ## Repository Structure
 
@@ -26,7 +30,9 @@ citu-compiler/
 │   ├── Parser.c
 │   ├── semantic.c
 │   ├── icg.c
-│   └── icg_opt.c
+│   ├── icg_opt.c
+│   ├── optimizer1.c
+│   └── optimizer2.c
 └── README.md
 ```
 
@@ -38,16 +44,20 @@ gcc -std=c99 -Wall -o parser docs/Parser.c
 gcc -std=c99 -Wall -o semantic docs/semantic.c
 gcc -std=c99 -Wall -o icg docs/icg.c
 gcc -std=c99 -Wall -o icg_opt docs/icg_opt.c
+gcc -std=c99 -Wall -Wextra -o optimizer1 docs/optimizer1.c
+gcc -std=c99 -Wall -Wextra -o optimizer2 docs/optimizer2.c
 ```
 
 ## Run
 
 ```sh
-./lexer prog.citu     # reads prog.citu, writes prog.tok
-./parser prog.tok     # reads prog.tok, writes prog.ast
-./semantic prog.ast   # reads prog.ast, writes prog.sym
-./icg prog.ast        # reads prog.ast and prog.sym, writes prog.tac
-./icg_opt prog.ast    # reads prog.ast and prog.sym, writes prog.opt.tac
+./lexer prog.citu       # reads prog.citu, writes prog.tok
+./parser prog.tok       # reads prog.tok, writes prog.ast
+./semantic prog.ast     # reads prog.ast, writes prog.sym
+./icg prog.ast          # reads prog.ast and prog.sym, writes prog.tac
+./icg_opt prog.ast      # reads prog.ast and prog.sym, writes prog.opt.tac
+./optimizer1 prog.ast   # reads prog.ast and prog.sym, writes prog.opt1.tac
+./optimizer2 prog.ast   # reads prog.ast and prog.sym, writes prog.opt2.tac
 ```
 
 ## Compiler Pipeline
@@ -56,45 +66,175 @@ gcc -std=c99 -Wall -o icg_opt docs/icg_opt.c
 Citu Source Code (.citu)
           |
           v
-    Lexical Analyzer
+   Lexical Analyzer
           |
        prog.tok
           |
           v
-    Syntax Analyzer
+   Syntax Analyzer
           |
        prog.ast
           |
           v
-    Semantic Analyzer
+   Semantic Analyzer
           |
        prog.sym
           |
           v
-    Intermediate Code Generation
+   AST + Symbol Table
           |
-          +-----------------------+
-          |                       |
-          v                       v
-      Code Gen 1              Code Gen 2
-          |                       |
-          |                Optimization Pass
-          |                       |
-          v                       v
-      prog.tac              prog.opt.tac
+          +----------------+----------------+----------------+
+          |                |                |                |
+          v                v                v                v
+      Code Gen 1       Code Gen 2       Optimizer 1      Optimizer 2
+          |                |                |                |
+          |           Basic             Local            Local and
+          |           Optimization      Optimization     Control-Flow
+          |                |                |             Optimization
+          |                |                |                |
+          v                v                v                v
+      prog.tac        prog.opt.tac     prog.opt1.tac    prog.opt2.tac
 ```
+
+All four intermediate code generators read the abstract syntax tree and
+symbol table independently. Each generator produces a separate TAC file,
+allowing comparison between different optimization levels.
+
+## Phase 1: Lexical Analysis
+
+Source file: [Lexer.c](Lexer.c)
+
+The lexical analyzer reads the Citu source program and converts it into
+a stream of tokens.
+
+The lexer recognizes:
+
+- Reserved keywords
+- Data type keywords
+- Identifiers
+- Integer literals
+- Real literals
+- Character literals
+- Arithmetic operators
+- Relational operators
+- Punctuation symbols
+- End-of-file tokens
+
+Supported data types include:
+
+- `int16`
+- `int32`
+- `uint16`
+- `uint32`
+- `real`
+- `char`
+
+The Citu language uses Roman Urdu keywords, including:
+
+| Keyword | Purpose |
+|---|---|
+| `jabtak` | While loop |
+| `agar` | Conditional statement |
+| `warna` | Else statement |
+| `shro` | Beginning of a block |
+| `khatam` | End of a block |
+| `nikal` | Break statement |
+| `medalo` | Assignment or initialization |
+| `likho` | Output operation |
+| `parho` | Input operation |
+| `kaam` | Function definition |
+| `wapas` | Return statement |
+| `khali` | Void return type |
+| `dhancha` | Structure definition |
+
+Lexical errors are reported with their corresponding line and column
+numbers.
+
+Input file: `prog.citu`
+
+Output file: `prog.tok`
+
+## Phase 2: Syntax Analysis
+
+Source file: [Parser.c](Parser.c)
+
+The syntax analyzer reads the token stream generated by the lexer and
+checks whether the program follows the grammar of the Citu language.
+
+The parser constructs an abstract syntax tree representing the structure
+of the source program.
+
+Supported syntax includes:
+
+- Variable declarations
+- Variable initialization
+- Assignment statements
+- Arithmetic expressions
+- Relational expressions
+- Conditional statements
+- While loops
+- Break statements
+- Function definitions
+- Function calls
+- Return statements
+- Arrays
+- Structures
+- Input and output statements
+
+Syntax errors are reported with their corresponding line and column
+numbers.
+
+Input file: `prog.tok`
+
+Output file: `prog.ast`
+
+## Phase 3: Semantic Analysis
+
+Source file: [semantic.c](semantic.c)
+
+The semantic analyzer reads the abstract syntax tree and validates the
+meaning of the program according to the semantic rules of the Citu
+language.
+
+The semantic analyzer performs:
+
+- Symbol table construction
+- Variable declaration checking
+- Identifier resolution
+- Scope management
+- Type checking
+- Assignment compatibility checking
+- Function declaration and call validation
+- Function parameter validation
+- Return type checking
+- Array validation
+- Structure and member validation
+- Semantic error and warning reporting
+
+Semantic errors and warnings are printed with their corresponding line
+numbers and recorded in the generated symbol table file.
+
+Input file: `prog.ast`
+
+Output file: `prog.sym`
+
+Intermediate code generation proceeds only when the symbol table reports
+no semantic errors.
 
 ## Phase 4 (Part 1): Code Gen 1
 
-Source file: [docs/icg.c](docs/icg.c)
+Source file: [icg.c](icg.c)
 
 The intermediate code generator converts the abstract syntax tree into
 three-address code (TAC) using quadruples, temporary variables and labels.
 
+A quadruple represents an intermediate instruction using an operator,
+operands and a result.
+
 Supported features include:
 
 - Arithmetic expressions
-- Variable declarations and initialisation
+- Variable declarations and initialization
 - Assignment statements
 - Conditional statements
 - While loops and break statements
@@ -104,11 +244,30 @@ Supported features include:
 - Return statements
 - Temporary variable and label generation
 
+### Three-Address Code Example
+
+Source expression:
+
+```text
+a medalo b + c * d;
+```
+
+Generated intermediate code:
+
+```text
+t1 = c * d
+t2 = b + t1
+a = t2
+```
+
+Temporary variables are used to store intermediate results, while labels
+are used to represent control-flow targets.
+
 The generator reads `prog.ast` and `prog.sym` and produces `prog.tac`.
 
 ## Phase 4 (Part 2): Code Gen 2 (Slightly Optimized)
 
-Source file: [docs/icg_opt.c](docs/icg_opt.c)
+Source file: [icg_opt.c](icg_opt.c)
 
 The optimized intermediate code generator extends Code Gen 1 by applying
 a lightweight optimization pass to the generated quadruples before
@@ -197,7 +356,7 @@ print a
 - Arithmetic optimizations are restricted to supported int32 operands.
 - Constant expressions that cause integer overflow are not folded.
 - Division-by-zero and modulo-by-zero expressions are not folded.
-- Floating-point arithmetic is not simplified by the integer optimization rules.
+- Floating-point arithmetic is not simplified by integer optimization rules.
 - Function calls, input/output operations, array operations and structure
   member operations are preserved by the optimization pass.
 - The original unoptimized TAC file is preserved.
@@ -206,6 +365,566 @@ The optimized generator reports the instruction counts before and
 after optimization.
 
 The generator reads `prog.ast` and `prog.sym` and produces `prog.opt.tac`.
+
+## Phase 5: Optimizer 1 and Optimizer 2
+
+Phase 5 extends the optimization capabilities introduced in Phase 4.
+
+While Code Gen 2 performs basic instruction-level optimization, Phase 5
+introduces local data-flow optimization, common subexpression elimination,
+control-flow optimization and dead temporary assignment elimination.
+
+The two optimizers are implemented as separate standalone C99 programs
+derived from the existing optimized intermediate code generator.
+
+The previous compiler phases and source files remain unchanged.
+
+### Phase 5 Objectives
+
+- Reduce unnecessary arithmetic calculations.
+- Propagate known constant values.
+- Eliminate unnecessary temporary copies.
+- Avoid repeated evaluation of identical expressions.
+- Simplify conditional branches with known constant conditions.
+- Remove locally unreachable instructions.
+- Eliminate unused temporary assignments.
+- Preserve the behavior of the original program.
+- Allow comparison between different optimization levels.
+
+### Optimizer Architecture
+
+Both optimizers read the abstract syntax tree and symbol table and
+regenerate typed quadruples before applying their optimization passes.
+
+They do not parse or modify the textual TAC files produced by Phase 4.
+
+This approach preserves the type information required for safe
+optimization and maintains compatibility with the existing compiler.
+
+```text
+Abstract Syntax Tree + Symbol Table
+                 |
+                 v
+       Typed Quadruple Generation
+                 |
+                 v
+         Basic Optimization
+                 |
+                 v
+       Local Data-Flow Optimization
+                 |
+                 +--------------------------+
+                 |                          |
+                 v                          v
+          Optimizer 1              Additional Control-Flow
+                 |                      Optimization
+                 |                          |
+                 |                          v
+                 |                  Dead Temporary
+                 |                     Elimination
+                 |                          |
+                 |                          v
+                 |                  Fixed-Point Passes
+                 |                          |
+                 v                          v
+          prog.opt1.tac              prog.opt2.tac
+```
+
+## Phase 5 (Part 1): Optimizer 1
+
+Source file: [optimizer1.c](optimizer1.c)
+
+Optimizer 1 extends the basic optimization techniques implemented in
+Code Gen 2 by introducing local data-flow optimization.
+
+It includes all Phase 4 optimization techniques and adds:
+
+- Local constant propagation
+- Local temporary copy propagation
+- Common subexpression elimination
+
+These techniques operate within conservative local regions of the
+generated intermediate code.
+
+### 1. Constant Propagation
+
+Constant propagation replaces operands with known constant values
+where it is safe to do so.
+
+This allows additional arithmetic expressions to be evaluated during
+compilation.
+
+```text
+Before:
+t1 = 5
+t2 = t1 * 4
+b = t2
+
+After:
+t1 = 5
+t2 = 20
+b = 20
+```
+
+Constant propagation works together with constant folding to simplify
+expressions involving multiple intermediate calculations.
+
+The implementation restricts arithmetic constant propagation to
+supported int32 values.
+
+### 2. Copy Propagation
+
+Copy propagation replaces references to temporary copies with their
+original operands wherever the replacement is safe.
+
+```text
+Before:
+t4 = t3
+t5 = t3 * t4
+
+After:
+t4 = t3
+t5 = t3 * t3
+```
+
+This reduces unnecessary dependencies between temporary variables
+and creates opportunities for further optimization.
+
+The implementation performs conservative propagation of temporary
+copies rather than unrestricted propagation of mutable user-variable
+aliases.
+
+### 3. Common Subexpression Elimination
+
+Common subexpression elimination identifies repeated arithmetic
+expressions whose operands have not changed.
+
+Instead of evaluating the same expression multiple times, the optimizer
+reuses an existing temporary result.
+
+```text
+Before:
+t3 = a + 2
+t4 = a + 2
+
+After:
+t3 = a + 2
+t4 = t3
+```
+
+This reduces repeated arithmetic calculations and improves the
+efficiency of the generated intermediate code.
+
+Common subexpression elimination is restricted to supported identical
+int32 arithmetic expressions within safe local regions.
+
+### Local Optimization Boundaries
+
+Optimizer 1 maintains information about known constants, temporary
+copies and previously evaluated expressions.
+
+To avoid using outdated information, optimization facts are discarded
+at conservative boundaries, including:
+
+- Labels
+- Conditional and unconditional branches
+- Function calls
+- Input operations
+- Memory writes
+- Assignments to user variables
+
+This prevents local optimization facts from being incorrectly reused
+after changes in program state or control flow.
+
+### Optimizer 1 Input and Output
+
+Input files:
+
+- `prog.ast`
+- `prog.sym`
+
+Output file:
+
+- `prog.opt1.tac`
+
+The existing TAC instruction format and temporary declaration section
+are preserved.
+
+## Phase 5 (Part 2): Optimizer 2
+
+Source file: [optimizer2.c](optimizer2.c)
+
+Optimizer 2 extends Optimizer 1 by introducing additional control-flow
+optimization and dead temporary assignment elimination.
+
+It includes all optimization techniques implemented in Code Gen 2 and
+Optimizer 1.
+
+Additional techniques include:
+
+- Constant conditional branch simplification
+- Unreachable instruction elimination
+- Dead temporary assignment elimination
+- Fixed-point optimization
+
+### 1. Constant Conditional Branch Simplification
+
+Conditional branch simplification evaluates supported constant
+conditions during compilation.
+
+When the result of a condition is known, the conditional branch can
+be removed or replaced with an unconditional jump.
+
+Example of a constant false condition:
+
+```text
+Before:
+ifFalse 2 > 3 goto L1
+print 99
+L1:
+
+After:
+goto L1
+print 99
+L1:
+```
+
+Example of a constant true condition:
+
+```text
+Before:
+ifFalse 5 > 3 goto L1
+print 10
+L1:
+
+After:
+print 10
+L1:
+```
+
+This optimization reduces unnecessary runtime condition evaluation
+and creates opportunities for unreachable instruction elimination.
+
+The implementation restricts constant branch evaluation to supported
+int32 conditions.
+
+### 2. Unreachable Instruction Elimination
+
+Unreachable instruction elimination removes instructions that cannot
+be executed following an unconditional jump or return statement,
+up to the next label.
+
+```text
+Before:
+goto L1
+print 99
+L1:
+print 10
+
+After:
+goto L1
+L1:
+print 10
+```
+
+The redundant jump elimination pass can then further simplify the code.
+
+```text
+After further optimization:
+L1:
+print 10
+```
+
+The optimizer conservatively retains labels and function entry points
+to avoid removing valid control-flow targets.
+
+This implementation performs local unreachable instruction elimination
+rather than full control-flow graph or interprocedural reachability
+analysis.
+
+### 3. Dead Temporary Assignment Elimination
+
+Dead temporary assignment elimination removes unnecessary assignments
+to temporary variables whose values are never used.
+
+```text
+Before:
+t1 = 5
+t2 = 20
+b = 20
+
+After:
+b = 20
+```
+
+The assignments to `t1` and `t2` are removed because their values are
+not required by subsequent instructions.
+
+The implementation restricts this optimization to unused int32
+temporary copies from constants or other temporary variables.
+
+The optimizer does not remove user-variable assignments merely because
+their results appear unused.
+
+Potentially trapping arithmetic and operations with side effects are
+not removed simply because their results are unused.
+
+### 4. Fixed-Point Optimization
+
+A single optimization pass may create opportunities for additional
+optimization.
+
+For example, constant propagation may simplify a conditional branch,
+which may expose unreachable instructions. Removing those instructions
+may then make additional temporary assignments unnecessary.
+
+Optimizer 2 repeatedly applies its optimization passes until the
+generated quadruples stabilize.
+
+```text
+Start
+  |
+  v
+Generate Typed Quadruples
+  |
+  v
+Apply Basic Optimization
+  |
+  v
+Apply Local Data-Flow Optimization
+  |
+  v
+Simplify Constant Conditional Branches
+  |
+  v
+Remove Unreachable Instructions
+  |
+  v
+Remove Dead Temporary Assignments
+  |
+  v
+Check Whether Quadruples Changed
+  |
+  +---- Yes ----> Repeat Optimization Passes
+  |
+  No
+  |
+  v
+Write Optimized Three-Address Code
+  |
+  v
+End
+```
+
+This allows the different optimization techniques to work together
+without requiring manual execution of individual passes.
+
+### Optimizer 2 Input and Output
+
+Input files:
+
+- `prog.ast`
+- `prog.sym`
+
+Output file:
+
+- `prog.opt2.tac`
+
+The existing TAC instruction format and temporary declaration section
+are preserved.
+
+Unused temporary declarations may remain in the TEMPS section even
+when their corresponding instructions have been eliminated.
+
+## Optimization Level Comparison
+
+| Optimization Technique | Code Gen 1 | Code Gen 2 | Optimizer 1 | Optimizer 2 |
+|---|---|---|---|---|
+| Three-address code generation | Yes | Yes | Yes | Yes |
+| Constant folding | No | Yes | Yes | Yes |
+| Algebraic simplification | No | Yes | Yes | Yes |
+| Redundant assignment elimination | No | Yes | Yes | Yes |
+| Redundant jump elimination | No | Yes | Yes | Yes |
+| Local constant propagation | No | No | Yes | Yes |
+| Local temporary copy propagation | No | No | Yes | Yes |
+| Common subexpression elimination | No | No | Yes | Yes |
+| Constant conditional branch simplification | No | No | No | Yes |
+| Unreachable instruction elimination | No | No | No | Yes |
+| Dead temporary assignment elimination | No | No | No | Yes |
+| Fixed-point optimization | No | No | No | Yes |
+
+## Phase 5 Optimization Safety
+
+Both optimizers use conservative optimization rules to preserve the
+behavior of the original intermediate code.
+
+The following safety restrictions are applied:
+
+- Integer arithmetic optimization is restricted to supported int32
+  operands.
+- Constant expressions that cause integer overflow are not folded.
+- Division-by-zero and modulo-by-zero expressions are not folded.
+- Floating-point arithmetic is not simplified using integer rules.
+- Mutable user-variable aliases are not propagated without appropriate
+  safety guarantees.
+- Local optimization facts are discarded at conservative control-flow
+  and program-state boundaries.
+- Function calls and input/output operations are not removed merely
+  because their results are unused.
+- Array and structure memory operations are handled conservatively.
+- User-variable assignments are not removed by dead temporary
+  assignment elimination.
+- Potentially trapping arithmetic is not removed simply because its
+  result is unused.
+- Labels and function entry points are preserved.
+- The original unoptimized and previously optimized TAC files are
+  preserved.
+- Both optimizers reject programs whose symbol tables report semantic
+  errors.
+
+## Phase 5 Testing
+
+### Example Citu Program
+
+The following program demonstrates constant folding, constant
+propagation, common subexpression elimination, constant branch
+simplification and dead temporary assignment elimination.
+
+Save the following program as `prog.citu`:
+
+```text
+int32 a medalo 7;
+int32 b medalo (2 + 3) * 4;
+int32 c medalo (a + 2) * (a + 2);
+
+agar (2 > 3) shro
+    likho(99);
+khatam
+
+likho(b);
+likho(c);
+```
+
+### Execute the Compiler
+
+```sh
+./lexer prog.citu
+./parser prog.tok
+./semantic prog.ast
+./icg prog.ast
+./icg_opt prog.ast
+./optimizer1 prog.ast
+./optimizer2 prog.ast
+```
+
+### Expected Program Output
+
+```text
+20
+81
+```
+
+The conditional statement evaluates to false, so the value `99` should
+not be printed.
+
+The expected output represents the behavior of the program if its
+generated TAC is executed by a subsequent backend.
+
+The current compiler generates intermediate code and does not directly
+execute the TAC.
+
+### Observed Instruction Counts
+
+| Compiler Stage | Number of Instructions |
+|---|---:|
+| Code Gen 2 | 13 |
+| Optimizer 1 | 13 |
+| Optimizer 2 | 8 |
+
+Optimizer 1 replaces repeated arithmetic calculations with temporary
+copies and simplifies chained constant expressions, even when the
+total instruction count remains unchanged.
+
+Optimizer 2 additionally removes unreachable instructions and unused
+temporary assignments.
+
+### Instruction Reduction
+
+The percentage reduction in intermediate instructions is calculated
+using the following formula:
+
+```text
+Reduction (%) =
+    ((Original Instructions - Optimized Instructions)
+     / Original Instructions) * 100
+```
+
+For Optimizer 2 compared with Code Gen 2:
+
+```text
+Original Instructions  = 13
+Optimized Instructions = 8
+
+Reduction = ((13 - 8) / 13) * 100
+
+Reduction = 38.46%
+```
+
+Optimizer 2 achieves a 38.46% reduction in intermediate instructions
+for this example compared with Code Gen 2.
+
+This percentage represents the result of the example program and is
+not a guaranteed reduction for every Citu program.
+
+### Optimizer 2 Generated TAC
+
+```text
+0:  a = 7
+1:  b = 20
+2:  t3 = a + 2
+3:  t5 = t3 * t3
+4:  c = t5
+5:  L1:
+6:  print b
+7:  print c
+--
+TEMPS
+t1  int32
+t2  int32
+t3  int32
+t4  int32
+t5  int32
+```
+
+The generated code demonstrates:
+
+- Evaluation of the constant expression during compilation.
+- Reuse of the common subexpression `a + 2`.
+- Removal of the unreachable output instruction.
+- Removal of unnecessary temporary assignments.
+- Preservation of the required output instructions.
+- Preservation of the existing TAC and TEMPS formats.
+
+### Compilation and Integration Testing
+
+Both optimizers were compiled using GCC with the C99 standard and
+the `-Wall` and `-Wextra` warning options.
+
+The example program was processed through the existing compiler
+pipeline.
+
+| Test | Result |
+|---|---|
+| Optimizer 1 compilation | Passed |
+| Optimizer 2 compilation | Passed |
+| Lexical analysis | Passed |
+| Syntax analysis | Passed |
+| Semantic analysis | Passed |
+| Optimizer 1 TAC generation | Passed |
+| Optimizer 2 TAC generation | Passed |
+
+These results represent an integration smoke test and do not constitute
+exhaustive semantic equivalence validation for all possible programs.
 
 ## Generated Files
 
@@ -216,21 +935,66 @@ The generator reads `prog.ast` and `prog.sym` and produces `prog.opt.tac`.
 | `prog.ast` | Abstract syntax tree generated by the parser |
 | `prog.sym` | Symbol table and semantic diagnostics |
 | `prog.tac` | Unoptimized three-address code generated by Code Gen 1 |
-| `prog.opt.tac` | Optimized three-address code generated by Code Gen 2 |
+| `prog.opt.tac` | Slightly optimized three-address code generated by Code Gen 2 |
+| `prog.opt1.tac` | Locally optimized three-address code generated by Optimizer 1 |
+| `prog.opt2.tac` | Further optimized three-address code generated by Optimizer 2 |
+
+Each optimization level produces a separate output file so that the
+generated instructions can be compared without overwriting previous
+results.
 
 ## Error Handling
 
-Lexical and syntax errors are printed with their line and column numbers.
-Semantic errors and warnings are printed with their line numbers, and are
-also listed at the end of `prog.sym`.
+Lexical and syntax errors are printed with their corresponding line
+and column numbers.
 
-Both intermediate code generators only run when `prog.sym` reports
-no semantic errors.
+Semantic errors and warnings are printed with their corresponding line
+numbers and are also listed at the end of `prog.sym`.
 
-## Documentation
+The intermediate code generators and both Phase 5 optimizers only run
+when `prog.sym` reports no semantic errors.
 
-The complete project documentation, including example programs, language
-grammar, semantic rules, data structures, intermediate file formats and
-code optimization techniques, is available in:
+Malformed intermediate input files and file access failures are also
+handled by the corresponding compiler components.
 
-[docs/Citu_Compiler_Documentation.md](docs/Citu_Compiler_Documentation.md)
+## Current Limitations
+
+- The compiler currently generates three-address intermediate code
+  rather than executable machine code.
+- Arithmetic optimization is conservatively restricted to supported
+  int32 operations.
+- Optimizer 1 performs local optimization rather than full global
+  data-flow analysis.
+- Optimizer 2 performs conservative local unreachable instruction
+  elimination rather than complete control-flow graph analysis.
+- Dead temporary assignment elimination is restricted to supported
+  temporary copies rather than general liveness-based dead code
+  elimination.
+- Unused temporary declarations may remain in the TEMPS section.
+- Optimization effectiveness depends on the structure and operations
+  of the input program.
+- Comprehensive regression and semantic equivalence testing remains
+  necessary to validate all supported language constructs.
+
+## Conclusion
+
+The Citu Compiler implements the major front-end and intermediate
+code generation phases of a compiler.
+
+Phase 4 introduces three-address code generation and basic optimization
+techniques, including constant folding, algebraic simplification,
+redundant assignment elimination and redundant jump elimination.
+
+Phase 5 extends these capabilities through two additional optimization
+levels.
+
+Optimizer 1 introduces local constant propagation, temporary copy
+propagation and common subexpression elimination.
+
+Optimizer 2 further improves the intermediate code through constant
+conditional branch simplification, unreachable instruction elimination,
+dead temporary assignment elimination and repeated optimization passes.
+
+The separate output files allow direct comparison between unoptimized,
+slightly optimized and further optimized intermediate code while
+preserving the existing compiler implementation.
