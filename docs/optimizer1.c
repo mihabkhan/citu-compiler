@@ -345,3 +345,149 @@ static int splitWords(const char *text, char words[][128], int max) {
         start = end + 1;
     }
 }
+
+
+/* ==================== Types (section 2.3, rule 4) ==================== */
+
+typedef enum {
+    TY_INT16, TY_INT32, TY_UINT16, TY_UINT32, TY_REAL, TY_CHAR,
+    TY_KHALI,     /* only the result of calling a khali function */
+    TY_ERROR      /* an error was already reported for this expression */
+} Ty;
+
+static const char *const TY_NAMES[] = {
+    "int16", "int32", "uint16", "uint32", "real", "char", "khali", "error"
+};
+
+/* Returns the scalar type with this name, or -1. */
+static int scalarFromName(const char *name) {
+    int i;
+    for (i = TY_INT16; i <= TY_CHAR; i++) {
+        if (strcmp(TY_NAMES[i], name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int isUnsignedType(Ty t) {
+    return t == TY_UINT16 || t == TY_UINT32;
+}
+
+static int typeBytes(Ty t) {
+    switch (t) {
+        case TY_CHAR:   return 1;
+        case TY_INT16:
+        case TY_UINT16: return 2;
+        default:        return 4;
+    }
+}
+
+/* Result type of an arithmetic operation. Integer types give the wider type;
+ * for two types of the same width, the unsigned one wins. Any real gives real. */
+static Ty widerType(Ty a, Ty b) {
+    if (a == TY_ERROR || b == TY_ERROR) return TY_ERROR;
+    if (a == TY_REAL || b == TY_REAL)   return TY_REAL;
+    if (typeBytes(a) != typeBytes(b))   return typeBytes(a) > typeBytes(b) ? a : b;
+    return isUnsignedType(a) ? a : b;
+}
+/* ==================== Tables (sections 3.3 to 3.5) ==================== */
+
+typedef enum { K_VARIABLE, K_ARRAY, K_PARAM, K_STRUCTVAR } SymKind;
+static const char *const SYMKIND_NAMES[] = { "VARIABLE", "ARRAY", "PARAM", "STRUCTVAR" };
+
+typedef struct Symbol {
+    char    name[32];
+    char    type[32];     /* int16, int32, uint16, uint32, real, char, or a struct name */
+    SymKind kind;
+    int     arraySize;    /* 0 for scalars */
+    int     sizeBytes;
+    int     offset;       /* global: data segment offset; local: frame offset */
+    char    scope[32];    /* "global" or the function name */
+    int     declLine;
+    struct Symbol *next;  /* chaining */
+} Symbol;
+
+typedef struct { Symbol *buckets[BUCKETS]; } SymbolTable;
+
+typedef struct { char name[32]; char type[8]; } Param;
+
+typedef struct FuncSymbol {
+    char  name[32];
+    char  returnType[8];  /* a type name or "khali" */
+    int   paramCount;
+    Param params[MAX_PARAMS];
+    int   declLine;
+    struct FuncSymbol *next;
+} FuncSymbol;
+
+typedef struct { FuncSymbol *buckets[BUCKETS]; } FuncTable;
+
+typedef struct { char name[32]; char type[8]; int sizeBytes; int offset; } Member;
+
+typedef struct StructSymbol {
+    char   name[32];
+    int    memberCount;
+    Member members[MAX_MEMBERS];
+    int    totalBytes;
+    int    declLine;
+    struct StructSymbol *next;
+} StructSymbol;
+
+typedef struct { StructSymbol *buckets[BUCKETS]; } StructTable;
+
+/* hashpjw (Aho, Sethi and Ullman), used with a prime table size of 211. */
+static unsigned hashName(const char *name) {
+    unsigned h = 0, g;
+    for (; *name != '\0'; name++) {
+        h = (h << 4) + (unsigned char)*name;
+        g = h & 0xF0000000u;
+        if (g != 0) {
+            h ^= g >> 24;
+            h ^= g;
+        }
+    }
+    return h % BUCKETS;
+}
+
+/* ==================== Compile errors (section 3.8) ==================== */
+
+typedef struct {
+    int  line, column;
+    char phase[10];
+    char msg[128];
+} CompileError;
+
+static CompileError *errorList = NULL;
+static int errorTotal = 0;
+static int errorCapacity = 0;
+
+static void icgError(int line, const char *fmt, ...) PRINTF_LIKE(2, 3);
+static void icgError(int line, const char *fmt, ...) {
+    CompileError *e;
+    va_list args;
+    if (errorTotal == errorCapacity) {
+        errorCapacity = errorCapacity ? errorCapacity * 2 : 16;
+        errorList = xrealloc(errorList, (size_t)errorCapacity * sizeof(CompileError));
+    }
+    e = &errorList[errorTotal++];
+    e->line = line;
+    e->column = 0;
+    snprintf(e->phase, sizeof e->phase, "ICG");
+    va_start(args, fmt);
+    vsnprintf(e->msg, sizeof e->msg, fmt, args);
+    va_end(args);
+}
+
+/* prog.ast and prog.sym disagree: they come from different runs. */
+static void mismatch(const char *fmt, ...) PRINTF_LIKE(1, 2);
+static void mismatch(const char *fmt, ...) {
+    va_list args;
+    fprintf(stderr, "icg: the .ast and .sym files do not match "
+                    "(run the parser and semantic analyzer again): ");
+    va_start(args, fmt);
+    vfprintf(stderr, fmt, args);
+    va_end(args);
+    fputc('\n', stderr);
+    exit(2);
+}
