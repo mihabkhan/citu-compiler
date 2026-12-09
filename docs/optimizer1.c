@@ -57,7 +57,7 @@ static void fatal(const char *fmt, ...) {
     exit(2);
 }
 
-* ==================== Abstract Syntax Tree (section 3.6) ==================== */
+/* ==================== Abstract Syntax Tree (section 3.6) ==================== */
 
 typedef enum {
     N_PROGRAM, N_DECL, N_ASSIGN, N_WHILE, N_IF, N_ELSE, N_BREAK,
