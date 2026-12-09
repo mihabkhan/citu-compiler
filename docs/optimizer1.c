@@ -56,3 +56,65 @@ static void fatal(const char *fmt, ...) {
     fputc('\n', stderr);
     exit(2);
 }
+
+* ==================== Abstract Syntax Tree (section 3.6) ==================== */
+
+typedef enum {
+    N_PROGRAM, N_DECL, N_ASSIGN, N_WHILE, N_IF, N_ELSE, N_BREAK,
+    N_PRINT, N_READ, N_COND, N_BINOP, N_UNARY,
+    N_IDENT, N_INDEX, N_INT, N_REAL, N_CHAR,
+    N_FUNC, N_PARAM, N_RETURN, N_CALL,     /* functions */
+    N_STRUCT, N_FIELD, N_MEMBER            /* structs */
+} NodeType;
+
+#define NODE_KIND_COUNT 24
+static const char *const KIND_NAMES[NODE_KIND_COUNT] = {
+    "PROGRAM", "DECL", "ASSIGN", "WHILE", "IF", "ELSE", "BREAK",
+    "PRINT", "READ", "COND", "BINOP", "UNARY",
+    "IDENT", "INDEX", "INT", "REAL", "CHAR",
+    "FUNC", "PARAM", "RETURN", "CALL",
+    "STRUCT", "FIELD", "MEMBER"
+};
+typedef struct ASTNode {
+    NodeType  kind;
+    char      value[128];      /* operator, name or literal text */
+    char      dataType[8];     /* filled in by semantic analysis */
+    int       line;
+    struct ASTNode **children; /* ordered child list */
+    int       childCount;
+    struct ASTNode  *elseBody; /* used only by N_IF */
+} ASTNode;
+
+static ASTNode **allNodes = NULL;
+static int nodeCount = 0;
+static int nodeCapacity = 0;
+
+static ASTNode *astNew(NodeType kind, const char *value, int line) {
+    ASTNode *node = xmalloc(sizeof(ASTNode));
+    node->kind = kind;
+    snprintf(node->value, sizeof node->value, "%s", value);
+    node->dataType[0] = '\0';
+    node->line = line;
+    node->children = NULL;
+    node->childCount = 0;
+    node->elseBody = NULL;
+    pushPointer((void ***)&allNodes, &nodeCount, &nodeCapacity, node);
+    return node;
+}
+
+static void astAddChild(ASTNode *parent, ASTNode *child) {
+    parent->children = xrealloc(parent->children,
+                                (size_t)(parent->childCount + 1) * sizeof(ASTNode *));
+    parent->children[parent->childCount++] = child;
+}
+
+static void astFreeAll(void) {
+    int i;
+    for (i = 0; i < nodeCount; i++) {
+        free(allNodes[i]->children);
+        free(allNodes[i]);
+    }
+    free(allNodes);
+    allNodes = NULL;
+    nodeCount = nodeCapacity = 0;
+}
