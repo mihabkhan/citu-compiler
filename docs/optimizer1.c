@@ -1660,3 +1660,122 @@ static void writeTac(FILE *out) {
         fprintf(out, "%-*s%s\n", nameWidth, temps[i].name, TY_NAMES[temps[i].type]);
     }
 }
+
+/* ==================== Program entry ==================== */
+
+/* Returns a new string: path with its extension replaced by ext. */
+static char *withExtension(const char *path, const char *ext) {
+    const char *slash = strrchr(path, '/');
+    const char *backslash = strrchr(path, '\\');
+    const char *base = path;
+    const char *dot;
+    size_t stem;
+    char *result;
+
+    if (slash != NULL && slash + 1 > base) base = slash + 1;
+    if (backslash != NULL && backslash + 1 > base) base = backslash + 1;
+
+    dot = strrchr(base, '.');
+    stem = dot != NULL ? (size_t)(dot - path) : strlen(path);
+
+    result = xmalloc(stem + strlen(ext) + 1);
+    memcpy(result, path, stem);
+    strcpy(result + stem, ext);
+    return result;
+}
+
+static void freeAll(void) {
+    int i;
+    for (i = 0; i < symbolCount; i++) free(symbolRows[i]);
+    for (i = 0; i < funcCount; i++)   free(funcRows[i]);
+    for (i = 0; i < structCount; i++) free(structRows[i]);
+    free(symbolRows);
+    free(funcRows);
+    free(structRows);
+    free(quads.code);
+    free(temps);
+    free(exitLabels);
+    free(localNames);
+    free(globalUses);
+    free(argStack);
+    free(errorList);
+    astFreeAll();
+}
+
+int main(int argc, char **argv) {
+    char *symPath, *tacPath;
+    ASTNode *root;
+    FILE *out;
+    int i, semanticErrors, failed;
+
+    if (argc != 2) {
+        fprintf(stderr, "Usage: optimizer1 prog.ast   (also reads prog.sym)\n");
+        return 2;
+    }
+    symPath = withExtension(argv[1], ".sym");
+    tacPath = withExtension(argv[1], ".opt1.tac");
+    if (strcmp(tacPath, argv[1]) == 0 || strcmp(symPath, argv[1]) == 0) {
+        fprintf(stderr, "icg: the input must be a .ast file, not '%s'\n", argv[1]);
+        return 2;
+    }
+    remove(tacPath);   /* never leave an out-of-date file behind */
+
+    semanticErrors = readSymbols(symPath);
+    if (semanticErrors > 0) {
+        fprintf(stderr, "icg: '%s' reports %d semantic error%s; fix %s before generating code\n",
+                symPath, semanticErrors, semanticErrors == 1 ? "" : "s",
+                semanticErrors == 1 ? "it" : "them");
+        freeAll();
+        free(symPath);
+        free(tacPath);
+        return 1;
+    }
+    inputPath = argv[1];
+    root = readTree(argv[1]);
+
+    if (findFunction("main") != NULL) {
+        icgError(findFunction("main")->declLine,
+                 "a function cannot be named 'main', because 'main:' marks the main program");
+    }
+    if (findFunction("global") != NULL) {
+        icgError(findFunction("global")->declLine,
+                 "a function cannot be named 'global', because .sym uses 'global' as a scope name");
+    }
+    if (errorTotal == 0) {
+        genProgram(root);
+    }
+
+    if (errorTotal > 0) {
+        for (i = 0; i < errorTotal; i++) {
+            fprintf(stderr, "[%s] line %d: %s\n", errorList[i].phase, errorList[i].line, errorList[i].msg);
+        }
+        fprintf(stderr, "%d error%s found.\n", errorTotal, errorTotal == 1 ? "" : "s");
+        freeAll();
+        free(symPath);
+        free(tacPath);
+        return 1;
+    }
+
+    {
+        int before = quads.count;
+        phase5Optimize();
+        printf("Optimization: %d -> %d instructions\n", before, quads.count);
+    }
+    out = fopen(tacPath, "w");
+    failed = out == NULL;
+    if (!failed) {
+        writeTac(out);
+        failed = ferror(out) != 0;
+        failed |= fclose(out) != 0;
+    }
+    if (failed) {
+        fprintf(stderr, "icg: cannot write '%s'\n", tacPath);
+        remove(tacPath);
+    } else {
+        printf("ICG: %d instructions, %d temporaries -> %s\n", quads.count, tempTotal, tacPath);
+    }
+    freeAll();
+    free(symPath);
+    free(tacPath);
+    return failed ? 2 : 0;
+}
