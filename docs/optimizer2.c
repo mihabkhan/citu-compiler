@@ -1385,3 +1385,399 @@ static void genFunction(const ASTNode *n) {
     }
     currentFunc = NULL;
 }
+
+
+/* Functions in source order, then main: with the top-level statements.
+ * main: is written only when the program has functions (section 4.4). */
+static void genProgram(const ASTNode *root) {
+    int i, hasFunctions = 0;
+
+    for (i = 0; i < root->childCount; i++) {
+        if (root->children[i]->kind == N_FUNC) {
+            genFunction(root->children[i]);
+            hasFunctions = 1;
+        }
+    }
+    if (hasFunctions) {
+        emitLabel("main");
+    }
+    for (i = 0; i < root->childCount; i++) {
+        const ASTNode *c = root->children[i];
+        if (c->kind == N_DECL) {
+            genDeclaration(c);
+        } else if (c->kind != N_FUNC && c->kind != N_STRUCT) {
+            genStatement(c);
+        }
+    }
+}
+
+/* ==================== Phase 4 Part 2: local optimization ==================== */
+/* Only int32 arithmetic is folded: no overflow, unsigned conversions,
+ * floating-point rounding changes, or division by zero. */
+static int intConstant(const char *s, long long *v) {
+    char *end;
+    const char *p = s;
+    if (*p == '-') ++p;
+    if (!*p || strspn(p, "0123456789") != strlen(p) || strlen(p) > 10)
+        return 0;
+    *v = strtoll(s, &end, 10);
+    return !*end && *v >= -2147483648LL && *v <= 2147483647LL;
+}
+
+static int int32Operand(const char *name) {
+    int i, found = 0;
+    long long value;
+    if (intConstant(name, &value)) return 1;
+    for (i = 0; i < tempTotal; ++i)
+        if (!strcmp(temps[i].name, name)) return temps[i].type == TY_INT32;
+    /* Names may occur in several scopes: require every match to be int32. */
+    for (i = 0; i < symbolCount; ++i) {
+        Symbol *s = symbolRows[i];
+        if (!strcmp(s->name, name)) {
+            if (strcmp(s->type, "int32") ||
+                (s->kind != K_VARIABLE && s->kind != K_PARAM)) return 0;
+            found = 1;
+        }
+    }
+    return found;
+}
+
+static void makeCopy(Quad *q, const char *value) {
+    char saved[80];
+    snprintf(saved, sizeof saved, "%s", value);
+    strcpy(q->op, "=");
+    strcpy(q->arg1, saved);
+    q->arg2[0] = '\0';
+}
+
+static void simplifyArithmetic(Quad *q) {
+    long long a, b, r;
+    int ca, cb;
+    char value[80];
+    char op = q->op[0];
+    if (strcmp(q->type, "int32") || strlen(q->op) != 1 ||
+        !strchr("+-*/%", op) || !int32Operand(q->arg1) ||
+        !int32Operand(q->arg2)) return;
+    ca = intConstant(q->arg1, &a);
+    cb = intConstant(q->arg2, &b);
+    if (ca && cb) {
+        if ((op == '/' || op == '%') &&
+            (b == 0 || (a == -2147483648LL && b == -1))) return;
+        switch (op) {
+            case '+': r = a + b; break;
+            case '-': r = a - b; break;
+            case '*': r = a * b; break;
+            case '/': r = a / b; break;
+            default: r = a % b; break;
+        }
+        if (r < -2147483648LL || r > 2147483647LL) return;
+        snprintf(value, sizeof value, "%lld", r);
+        makeCopy(q, value);
+    } else if (cb && ((b == 0 && (op == '+' || op == '-')) ||
+                      (b == 1 && (op == '*' || op == '/')))) {
+        makeCopy(q, q->arg1);
+    } else if (ca && ((a == 0 && op == '+') || (a == 1 && op == '*'))) {
+        makeCopy(q, q->arg2);
+    }
+}
+
+static void optimizeQuads(void) {
+    int i, out = 0;
+    for (i = 0; i < quads.count; ++i) simplifyArithmetic(&quads.code[i]);
+    for (i = 0; i < quads.count; ++i) {
+        Quad *q = &quads.code[i];
+        if (!strcmp(q->op, "=") && !strcmp(q->arg1, q->result)) continue;
+        if (!strcmp(q->op, "goto") && i + 1 < quads.count &&
+            !strcmp(quads.code[i+1].op, "label") &&
+            !strcmp(q->result, quads.code[i+1].result)) continue;
+        quads.code[out++] = *q;
+    }
+    quads.count = out;
+}
+
+/* Phase 5: conservative local data-flow and control-flow optimization. */
+static int tempIndex(const char *s) {
+    int i;
+    for (i=0;i<tempTotal;i++) if (!strcmp(temps[i].name,s)) return i;
+    return -1;
+}
+static int arithmetic(const Quad *q) {
+    return strlen(q->op)==1 && strchr("+-*/%",q->op[0]) != NULL;
+}
+static int barrier(const Quad *q) {
+    return !strcmp(q->op,"label") || !strcmp(q->op,"goto") ||
+        !strcmp(q->op,"ifFalse") || !strcmp(q->op,"return") ||
+        !strcmp(q->op,"call") || !strcmp(q->op,"read") ||
+        !strcmp(q->op,"[]=") || !strcmp(q->op,".=") ||
+        (q->result[0] && tempIndex(q->result)<0);
+}
+static void propagate(char *s, char (*known)[80]) {
+    int t=tempIndex(s);
+    if(t>=0 && known[t][0]) strcpy(s,known[t]);
+}
+static void localPass(void) {
+    int i,j,t; long long v;
+    char (*known)[80]=calloc((size_t)(tempTotal+1),80);
+    if(!known) { fprintf(stderr,"optimizer: out of memory\n"); exit(2); }
+    int start=0;
+    for(i=0;i<quads.count;i++) {
+        Quad *q=&quads.code[i];
+        if(!strcmp(q->op,"label")) { memset(known,0,(size_t)(tempTotal+1)*80); start=i+1; }
+        if((arithmetic(q) || !strcmp(q->op,"=")) && !strcmp(q->type,"int32")) {
+            propagate(q->arg1,known); if(arithmetic(q)) propagate(q->arg2,known);
+            simplifyArithmetic(q);
+        }
+        if(!strcmp(q->op,"ifFalse") && int32Operand(q->arg1) && int32Operand(q->arg2)) { propagate(q->arg1,known); propagate(q->arg2,known); }
+        t=tempIndex(q->result);
+        if(arithmetic(q) && t>=0 && !strcmp(q->type,"int32") && int32Operand(q->arg1) && int32Operand(q->arg2)) {
+            for(j=start;j<i;j++) {
+                Quad *p=&quads.code[j];
+                if(arithmetic(p) && !strcmp(p->type,q->type) && !strcmp(p->op,q->op) &&
+                    !strcmp(p->arg1,q->arg1) && !strcmp(p->arg2,q->arg2) && tempIndex(p->result)>=0) {
+                    makeCopy(q,p->result); break;
+                }
+            }
+        }
+        if(t>=0) {
+            known[t][0]=0;
+            if(!strcmp(q->op,"=") && !strcmp(q->type,"int32") &&
+               (intConstant(q->arg1,&v) || (tempIndex(q->arg1)>=0 && int32Operand(q->arg1))))
+                strcpy(known[t],q->arg1);
+        }
+        if(barrier(q)) { memset(known,0,(size_t)(tempTotal+1)*80); start=i+1; }
+    }
+    free(known);
+}
+#if OPT_LEVEL == 2
+static void controlPass(void) {
+    int i,out=0,dead=0; long long a,b;
+    for(i=0;i<quads.count;i++) {
+        Quad *q=&quads.code[i];
+        if(!strcmp(q->op,"label")) dead=0;
+        if(dead) continue;
+        if(!strcmp(q->op,"ifFalse") && intConstant(q->arg1,&a) && intConstant(q->arg2,&b)) {
+            int truth;
+            if(!strcmp(q->relop,"==")) truth=a==b;
+            else if(!strcmp(q->relop,"!=")) truth=a!=b;
+            else if(!strcmp(q->relop,"<")) truth=a<b;
+            else if(!strcmp(q->relop,">")) truth=a>b;
+            else if(!strcmp(q->relop,"<=")) truth=a<=b;
+            else if(!strcmp(q->relop,">=")) truth=a>=b;
+            else { quads.code[out++]=*q; continue; }
+            if(truth) continue;
+            strcpy(q->op,"goto"); q->arg1[0]=q->arg2[0]=q->relop[0]=0;
+        }
+        quads.code[out++]=*q;
+        if(!strcmp(q->op,"goto") || !strcmp(q->op,"return")) dead=1;
+    }
+    quads.count=out;
+}
+static void deadCopies(void) {
+    int i,j,out=0; long long v;
+    for(i=0;i<quads.count;i++) {
+        Quad *q=&quads.code[i];
+        if(!strcmp(q->op,"=") && tempIndex(q->result)>=0 && !strcmp(q->type,"int32") && (intConstant(q->arg1,&v) || tempIndex(q->arg1)>=0)) {
+            for(j=0;j<quads.count;j++) {
+                Quad *p=&quads.code[j];
+                if(i!=j && (!strcmp(p->arg1,q->result) || !strcmp(p->arg2,q->result) || !strcmp(p->result,q->result))) break;
+            }
+            if(j==quads.count) { q->op[0]=0; continue; }
+        }
+    }
+    for(i=0;i<quads.count;i++) if(quads.code[i].op[0]) quads.code[out++]=quads.code[i];
+    quads.count=out;
+}
+#endif
+static void phase5Optimize(void) {
+    optimizeQuads();
+#if OPT_LEVEL == 2
+    for(;;) {
+        int n=quads.count;
+        Quad *old=xmalloc((size_t)(n+1)*sizeof(Quad));
+        memcpy(old,quads.code,(size_t)n*sizeof(Quad));
+        localPass(); controlPass(); optimizeQuads(); deadCopies();
+        int stable=n==quads.count && !memcmp(old,quads.code,(size_t)n*sizeof(Quad));
+        free(old); if(stable) break;
+    }
+#else
+    localPass(); optimizeQuads();
+#endif
+}
+
+/* ==================== Writing prog.tac (section 4.4) ==================== */
+
+static void writeQuad(FILE *out, const Quad *q) {
+    const char *op = q->op;
+
+    if (strcmp(op, "label") == 0) {
+        fprintf(out, "%s:", q->result);
+    } else if (strcmp(op, "goto") == 0) {
+        fprintf(out, "goto %s", q->result);
+    } else if (strcmp(op, "ifFalse") == 0) {
+        fprintf(out, "ifFalse %s %s %s goto %s", q->arg1, q->relop, q->arg2, q->result);
+    } else if (strcmp(op, "=") == 0) {
+        fprintf(out, "%s = %s", q->result, q->arg1);
+    } else if (strcmp(op, "=[]") == 0) {
+        fprintf(out, "%s = %s[%s]", q->result, q->arg1, q->arg2);
+    } else if (strcmp(op, "[]=") == 0) {
+        fprintf(out, "%s[%s] = %s", q->result, q->arg1, q->arg2);
+    } else if (strcmp(op, ".") == 0) {
+        fprintf(out, "%s = %s.%s", q->result, q->arg1, q->arg2);
+    } else if (strcmp(op, ".=") == 0) {
+        fprintf(out, "%s.%s = %s", q->result, q->arg1, q->arg2);
+    } else if (strcmp(op, "print") == 0 || strcmp(op, "read") == 0 ||
+               strcmp(op, "param") == 0) {
+        fprintf(out, "%s %s", op, q->arg1);
+    } else if (strcmp(op, "return") == 0) {
+        fprintf(out, q->arg1[0] ? "return %s" : "return", q->arg1);
+    } else if (strcmp(op, "call") == 0) {
+        if (q->result[0] != '\0') {
+            fprintf(out, "%s = call %s, %s", q->result, q->arg1, q->arg2);
+        } else {
+            fprintf(out, "call %s, %s", q->arg1, q->arg2);
+        }
+    } else {
+        fprintf(out, "%s = %s %s %s", q->result, q->arg1, op, q->arg2);
+    }
+    fputc('\n', out);
+}
+
+static void writeTac(FILE *out) {
+    char index[24];
+    int i, width = 4, nameWidth = 4;
+
+    width = (int)snprintf(index, sizeof index, "%d:", quads.count > 0 ? quads.count - 1 : 0) + 1;
+    if (width < 4) width = 4;
+    for (i = 0; i < quads.count; i++) {
+        snprintf(index, sizeof index, "%d:", i);
+        fprintf(out, "%-*s", width, index);
+        writeQuad(out, &quads.code[i]);
+    }
+    fprintf(out, "--\nTEMPS\n");
+    for (i = 0; i < tempTotal; i++) {
+        int len = (int)strlen(temps[i].name) + 2;
+        if (len > nameWidth) nameWidth = len;
+    }
+    for (i = 0; i < tempTotal; i++) {
+        fprintf(out, "%-*s%s\n", nameWidth, temps[i].name, TY_NAMES[temps[i].type]);
+    }
+}
+
+/* ==================== Program entry ==================== */
+
+/* Returns a new string: path with its extension replaced by ext. */
+static char *withExtension(const char *path, const char *ext) {
+    const char *slash = strrchr(path, '/');
+    const char *backslash = strrchr(path, '\\');
+    const char *base = path;
+    const char *dot;
+    size_t stem;
+    char *result;
+
+    if (slash != NULL && slash + 1 > base) base = slash + 1;
+    if (backslash != NULL && backslash + 1 > base) base = backslash + 1;
+
+    dot = strrchr(base, '.');
+    stem = dot != NULL ? (size_t)(dot - path) : strlen(path);
+
+    result = xmalloc(stem + strlen(ext) + 1);
+    memcpy(result, path, stem);
+    strcpy(result + stem, ext);
+    return result;
+}
+
+static void freeAll(void) {
+    int i;
+    for (i = 0; i < symbolCount; i++) free(symbolRows[i]);
+    for (i = 0; i < funcCount; i++)   free(funcRows[i]);
+    for (i = 0; i < structCount; i++) free(structRows[i]);
+    free(symbolRows);
+    free(funcRows);
+    free(structRows);
+    free(quads.code);
+    free(temps);
+    free(exitLabels);
+    free(localNames);
+    free(globalUses);
+    free(argStack);
+    free(errorList);
+    astFreeAll();
+}
+
+int main(int argc, char **argv) {
+    char *symPath, *tacPath;
+    ASTNode *root;
+    FILE *out;
+    int i, semanticErrors, failed;
+
+    if (argc != 2) {
+        fprintf(stderr, "Usage: optimizer2 prog.ast   (also reads prog.sym)\n");
+        return 2;
+    }
+    symPath = withExtension(argv[1], ".sym");
+    tacPath = withExtension(argv[1], ".opt2.tac");
+    if (strcmp(tacPath, argv[1]) == 0 || strcmp(symPath, argv[1]) == 0) {
+        fprintf(stderr, "icg: the input must be a .ast file, not '%s'\n", argv[1]);
+        return 2;
+    }
+    remove(tacPath);   /* never leave an out-of-date file behind */
+
+    semanticErrors = readSymbols(symPath);
+    if (semanticErrors > 0) {
+        fprintf(stderr, "icg: '%s' reports %d semantic error%s; fix %s before generating code\n",
+                symPath, semanticErrors, semanticErrors == 1 ? "" : "s",
+                semanticErrors == 1 ? "it" : "them");
+        freeAll();
+        free(symPath);
+        free(tacPath);
+        return 1;
+    }
+    inputPath = argv[1];
+    root = readTree(argv[1]);
+
+    if (findFunction("main") != NULL) {
+        icgError(findFunction("main")->declLine,
+                 "a function cannot be named 'main', because 'main:' marks the main program");
+    }
+    if (findFunction("global") != NULL) {
+        icgError(findFunction("global")->declLine,
+                 "a function cannot be named 'global', because .sym uses 'global' as a scope name");
+    }
+    if (errorTotal == 0) {
+        genProgram(root);
+    }
+
+    if (errorTotal > 0) {
+        for (i = 0; i < errorTotal; i++) {
+            fprintf(stderr, "[%s] line %d: %s\n", errorList[i].phase, errorList[i].line, errorList[i].msg);
+        }
+        fprintf(stderr, "%d error%s found.\n", errorTotal, errorTotal == 1 ? "" : "s");
+        freeAll();
+        free(symPath);
+        free(tacPath);
+        return 1;
+    }
+
+    {
+        int before = quads.count;
+        phase5Optimize();
+        printf("Optimization: %d -> %d instructions\n", before, quads.count);
+    }
+    out = fopen(tacPath, "w");
+    failed = out == NULL;
+    if (!failed) {
+        writeTac(out);
+        failed = ferror(out) != 0;
+        failed |= fclose(out) != 0;
+    }
+    if (failed) {
+        fprintf(stderr, "icg: cannot write '%s'\n", tacPath);
+        remove(tacPath);
+    } else {
+        printf("ICG: %d instructions, %d temporaries -> %s\n", quads.count, tempTotal, tacPath);
+    }
+    freeAll();
+    free(symPath);
+    free(tacPath);
+    return failed ? 2 : 0;
+}
