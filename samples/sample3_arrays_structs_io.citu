@@ -1,0 +1,35 @@
+dhancha Student shro
+ int32 id;
+ int32 marks;
+ char grade;
+khatam
+int32 data[5];
+int32 i medalo 0;
+int32 total medalo 0;
+int32 best medalo 0;
+dhancha Student s;
+jabtak (i < 5) shro
+ parho(data[i]);
+ total medalo total + data[i];
+ agar (data[i] > best) shro
+  best medalo data[i];
+ khatam
+ i medalo i + 1;
+khatam
+s.id medalo 101;
+s.marks medalo total / 5;
+agar (s.marks > 59) shro
+ s.grade medalo 'P';
+warna
+ s.grade medalo 'F';
+khatam
+likho(total);
+likho(best);
+likho(s.id);
+likho(s.marks);
+likho(s.grade);
+i medalo 4;
+jabtak (i > 0 - 1) shro
+ likho(data[i]);
+ i medalo i - 1;
+khatam

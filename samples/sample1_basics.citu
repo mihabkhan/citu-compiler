@@ -1,1 +1,32 @@
-
+int32 i medalo 1;
+int32 sum medalo 0;
+int32 evens medalo 0;
+uint16 big medalo 60000;
+int16 neg medalo -25;
+char grade medalo 'A';
+jabtak (i < 11) shro
+ sum medalo sum + i;
+ agar (i % 2 = 0) shro
+  evens medalo evens + 1;
+ khatam
+ i medalo i + 1;
+khatam
+likho(sum);
+likho(evens);
+agar (sum > 50) shro
+ likho(1);
+warna
+ likho(0);
+khatam
+int32 n medalo 0;
+jabtak (n < 100) shro
+ n medalo n + 7;
+ agar (n > 30) shro
+  nikal;
+ khatam
+khatam
+likho(n);
+likho(big);
+likho(neg);
+likho(grade);
+likho((sum - 5) * 2 + 10 / 3);

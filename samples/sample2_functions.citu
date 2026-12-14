@@ -1,0 +1,40 @@
+kaam khali banner() shro
+ likho(777);
+khatam
+kaam int32 square(int32 x) shro
+ wapas x * x;
+khatam
+kaam int32 fact(int32 n) shro
+ agar (n < 2) shro
+  wapas 1;
+ khatam
+ wapas n * fact(n - 1);
+khatam
+kaam int32 fib(int32 n) shro
+ agar (n < 2) shro
+  wapas n;
+ khatam
+ wapas fib(n - 1) + fib(n - 2);
+khatam
+kaam int32 gcd(int32 a, int32 b) shro
+ int32 t medalo 0;
+ jabtak (b > 0) shro
+  t medalo a % b;
+  a medalo b;
+  b medalo t;
+ khatam
+ wapas a;
+khatam
+kaam int32 maxof(int32 a, int32 b) shro
+ agar (a > b) shro
+  wapas a;
+ warna
+  wapas b;
+ khatam
+khatam
+banner();
+likho(square(12));
+likho(fact(6));
+likho(fib(10));
+likho(gcd(84, 36));
+likho(maxof(square(3), fact(3)));
