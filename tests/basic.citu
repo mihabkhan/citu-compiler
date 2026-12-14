@@ -1,1 +1,8 @@
-
+int32 a medalo 7;
+int32 b medalo (2 + 3) * 4;
+int32 c medalo (a + 2) * (a + 2);
+agar (2 > 3) shro
+ likho(99);
+khatam
+likho(b);
+likho(c);
