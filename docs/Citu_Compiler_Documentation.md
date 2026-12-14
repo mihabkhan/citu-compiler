@@ -3,12 +3,13 @@
 CS426 Compiler Construction. Student ID: Bscs23168. Name: Mihab Khan.
 
 This repository contains the lexer, parser, semantic analyzer, intermediate
-code generator, slightly optimized intermediate code generator, and two
-additional intermediate code optimizers.
+code generator, slightly optimized intermediate code generator, two
+additional intermediate code optimizers, a native AMD64 code generator
+(`exegen`) and a custom linker that writes Windows PE32+ executables.
 
 The compiler implements lexical analysis, syntax analysis, semantic analysis,
-intermediate code generation and multiple levels of code optimization for
-the Citu programming language.
+intermediate code generation, multiple levels of code optimization and native
+executable generation for the Citu programming language.
 
 ## Compiler Phases
 
@@ -19,6 +20,7 @@ the Citu programming language.
 - Phase 4 (Part 2): Code Gen 2 — Slightly Optimized Code Generation
 - Phase 5 (Part 1): Optimizer 1 — Local Data-Flow Optimization
 - Phase 5 (Part 2): Optimizer 2 — Control-Flow and Dead Temporary Optimization
+- Phase 6: Native executable generation and custom linker (integer/character backend)
 
 ## Repository Structure
 
@@ -32,7 +34,12 @@ citu-compiler/
 │   ├── icg.c
 │   ├── icg_opt.c
 │   ├── optimizer1.c
-│   └── optimizer2.c
+│   ├── optimizer2.c
+│   ├── exegen.c
+│   └── linker.c
+├── samples/ (three sample Citu programs with expected outputs)
+├── tests/ (programs, expected outputs, harness and runner)
+├── TEST_RESULTS.txt
 └── README.md
 ```
 
@@ -46,7 +53,12 @@ gcc -std=c99 -Wall -o icg docs/icg.c
 gcc -std=c99 -Wall -o icg_opt docs/icg_opt.c
 gcc -std=c99 -Wall -Wextra -o optimizer1 docs/optimizer1.c
 gcc -std=c99 -Wall -Wextra -o optimizer2 docs/optimizer2.c
+gcc -std=c99 -Wall -Wextra -o exegen docs/exegen.c      # needs docs/optimizer2.c
+gcc -std=c99 -Wall -Wextra -o linker docs/linker.c
 ```
+
+On Windows (GCC/MinGW) use the same commands with `.exe` output names.
+`exegen.c` includes `optimizer2.c`, so both files must be in `docs/`.
 
 ## Run
 
@@ -58,6 +70,8 @@ gcc -std=c99 -Wall -Wextra -o optimizer2 docs/optimizer2.c
 ./icg_opt prog.ast      # reads prog.ast and prog.sym, writes prog.opt.tac
 ./optimizer1 prog.ast   # reads prog.ast and prog.sym, writes prog.opt1.tac
 ./optimizer2 prog.ast   # reads prog.ast and prog.sym, writes prog.opt2.tac
+./exegen prog.ast       # reads prog.ast and prog.sym, writes prog.cobj
+./linker prog.cobj      # reads prog.cobj, writes prog.exe (run on Windows)
 ```
 
 ## Compiler Pipeline
@@ -94,6 +108,22 @@ Citu Source Code (.citu)
           |                |                |                |
           v                v                v                v
       prog.tac        prog.opt.tac     prog.opt1.tac    prog.opt2.tac
+```
+
+Phase 6 is a separate branch that starts from the same AST and symbol table:
+
+```text
+ prog.ast + prog.sym
+          |
+          v
+   exegen (typed quadruples -> Phase 5 optimization -> AMD64 code)
+          |
+       prog.cobj   (custom relocatable object)
+          |
+          v
+   linker (resolve symbols, apply relocations, write PE32+)
+          |
+       prog.exe    (Windows AMD64 console executable)
 ```
 
 All four intermediate code generators read the abstract syntax tree and
@@ -782,7 +812,7 @@ The following safety restrictions are applied:
 - Both optimizers reject programs whose symbol tables report semantic
   errors.
 
-## Phase 5 Testing
+## Phase 5 and Phase 6 Integration Testing
 
 ### Example Citu Program
 
@@ -827,11 +857,7 @@ likho(c);
 The conditional statement evaluates to false, so the value `99` should
 not be printed.
 
-The expected output represents the behavior of the program if its
-generated TAC is executed by a subsequent backend.
-
-The current compiler generates intermediate code and does not directly
-execute the TAC.
+Phase 5 produces TAC for inspection. Phase 6 independently regenerates optimized typed quadruples and emits a native executable. Run `./exegen prog.ast` and `./linker prog.cobj`, then run `prog.exe` on Windows.
 
 ### Observed Instruction Counts
 
@@ -926,6 +952,336 @@ pipeline.
 These results represent an integration smoke test and do not constitute
 exhaustive semantic equivalence validation for all possible programs.
 
+## Phase 6: Executable Generation and Linker
+
+Source files: [exegen.c](exegen.c) and [linker.c](linker.c)
+
+Phase 6 turns the optimized intermediate code into a runnable Windows
+executable in two steps: `exegen` produces a custom object file and
+`linker` turns it into a PE32+ `.exe`.
+
+### Architecture
+
+`exegen.c` includes the existing `optimizer2.c` implementation with its
+entry point renamed at preprocessing time (`#define main optimizer2_main`).
+It reads `.ast` and `.sym`, rejects programs with semantic errors,
+regenerates typed quadruples and calls `phase5Optimize()`. It does not
+parse `.opt2.tac`. The existing source files remain unchanged.
+
+```text
+prog.ast + prog.sym -> typed quadruples -> Phase 5 optimization
+                    -> AMD64 emitter -> prog.cobj -> linker -> prog.exe
+```
+
+The native emitter uses:
+
+- AMD64 instructions with RIP-relative data references and relative
+  calls and jumps.
+- Stack slots for local variables and temporaries referenced in the current function or main region (4 bytes per temporary).
+- Global objects in `.data` with their symbol-table byte sizes; structure
+  member offsets come from the symbol table.
+- A private stack-argument convention for Citu functions (up to eight
+  parameters, each 4 bytes at `[rsp+32+4*i]` in the caller's outgoing area).
+- The Windows x64 calling convention for imported CRT functions
+  (`rcx`, `rdx`, 32-byte shadow space, 16-byte stack alignment).
+
+### Quadruple to machine code mapping
+
+| Quadruple | Native code |
+|---|---|
+| `=` | load source into `eax`, store to destination (width by type) |
+| `+ - *` | `add`, `sub`, `imul` on 32-bit registers |
+| `/ %` | `cdq; idiv` (signed) or `xor edx,edx; div` (unsigned); `%` takes `edx` |
+| `ifFalse a rel b goto L` | `cmp eax,ecx` then the inverse conditional jump (signed or unsigned forms) |
+| `goto` | `jmp rel32` |
+| `print` | `printf("%d\n" / "%u\n" / "%c\n", value)` via the import table |
+| `read` | `scanf("%d" / "%u" / "%hd" / "%hu" / " %c", &variable)` |
+| `=[]`, `[]=` | address = base + index * element size, then load/store |
+| `.`, `.=` | address = struct base + member offset, then load/store |
+| `param`, `call`, `return` | arguments stored to the outgoing area, `call rel32`, result in `eax` |
+
+Every program ends with `exit(0)` through the import table.
+
+### Object format
+
+The custom `.cobj` file starts with a text header:
+
+```text
+CITUOBJ1 <code_size> <data_size> <entry_offset>
+S <offset> <name>        ; code symbol (function or label)
+R <offset> <name>        ; 4-byte relative displacement to patch
+END
+<raw code bytes><raw data bytes>
+```
+
+Relocation names beginning with `#` refer to a data offset (for example
+`#12`); names beginning with `@` refer to an import slot (`@printf`,
+`@scanf`, `@exit`); any other name refers to a code symbol. All sizes
+and offsets are in bytes. This is not a standard COFF object.
+
+### Recorded object and machine code example
+
+For `tests/basic.citu`, the generated object begins:
+
+```text
+CITUOBJ1 186 20 0
+S 0 main
+R 15 #0
+R 29 #4
+R 38 #0
+```
+
+The linked executable disassembles as follows (GNU objdump):
+
+```text
+140001000: sub $0x58,%rsp
+140001007: mov $0x7,%eax
+14000100c: lea 0xfed(%rip),%rdx
+140001013: mov %eax,(%rdx)
+```
+
+### Linker
+
+`linker.c` reads one `.cobj`, validates the header, sizes and records,
+detects duplicate and unresolved symbols, lays out the sections and
+applies relative relocations using `target_RVA - (patch_RVA + 4)`.
+
+| Property | Value |
+|---|---|
+| Format | PE32+ (AMD64), console subsystem |
+| Image base | `0x140000000` |
+| Section alignment / file alignment | 4096 / 512 bytes |
+| `.text` | RVA `0x1000`, readable and executable |
+| `.data` | following page, readable and writable |
+| `.idata` | import descriptor, lookup table, IAT and names for `msvcrt.dll`: `printf`, `scanf`, `exit` |
+| Entry point | `.text` base + entry offset of the generated main program |
+
+The output file is deleted before linking, so a failed link never leaves a
+stale `.exe`. No external linker is used.
+
+### Build and run
+
+```powershell
+gcc -std=c99 -Wall -Wextra -o exegen.exe docs/exegen.c
+gcc -std=c99 -Wall -Wextra -o linker.exe docs/linker.c
+.\exegen.exe prog.ast
+.\linker.exe prog.cobj
+.\prog.exe
+```
+
+Run the lexer, parser and semantic analyzer first. The Phase 5 textual TAC
+is optional for inspection and is not an input to exegen. Stop after any
+nonzero exit status.
+
+### Supported features and limitations
+
+Supported: integer and character scalars, arithmetic, relational
+conditions, `agar`/`warna`, `jabtak`, `nikal`, integer/character arrays,
+structure members, functions with up to eight parameters, `likho`, `parho`.
+
+Not supported or limited:
+
+- Real values (declarations, temporaries, parameters, return types and structure members) are
+  rejected by exegen with an error and no `.cobj` is produced.
+- A local variable with the same name as a global is rejected.
+- Each frame reserves slots only for temporaries referenced in its own region, plus locals and outgoing call space. Frames above 4096 bytes are rejected.
+- No array bounds checking.
+- Division or modulo by zero and signed 32-bit division overflow terminate with exit status 3.
+- No exception unwind metadata, multi-object linking or ASLR.
+- Windows only; the output depends on `msvcrt.dll`.
+- This is an educational single-object linker, not a general COFF linker.
+  The earlier semantic and optimizer limitations also apply.
+
+### Testing
+
+| Test file | Input | Expected output | Result |
+|---|---|---|---|
+| `tests/basic.citu` | none | `20`, `81` | Linux harness and native Windows: passed |
+| `tests/features.citu` | none | `12`, `A` | Linux harness and native Windows: passed |
+| `tests/input.citu` | `7` | `14` | Linux harness and native Windows: passed |
+| `tests/unsupported_real.citu` | none | exegen error, no `.cobj` | Rejected as expected |
+| `tests/regression.citu` | 19 | 42, 120, 34, -12, 60000, 3, 19 | Linux harness and native Windows: passed |
+| `tests/mixed.citu` | none | 1 | Linux harness and native Windows: passed |
+| `tests/divzero.citu` | 0 | no output, exit 3 | Linux harness and native Windows: passed |
+| `tests/divoverflow.citu` | -1 | no output, exit 3 | Linux harness and native Windows: passed |
+| `tests/real_member.citu` | none | rejected | Passed |
+| Duplicate/unresolved symbols | synthetic objects | rejected | Passed |
+| Native Windows execution | — | — | Passed: 11/11 tests, runner exit 0 |
+
+The positive programs were executed by a Linux harness that loads the
+generated machine code using the Microsoft x64 calling convention with
+substituted CRT imports. GNU `objdump` recognized the output as PE32+ with
+`msvcrt.dll` imports, and the relocation arithmetic was checked against a
+disassembly of a hand-built object. These are smoke tests, not a proof of
+full language equivalence. The regression program covers a void function named L1, implicit return, recursion, nested calls, eight parameters, narrow integers, break and array input. The existing IR label allocator skips function names. Mixed comparison follows the existing wider-type rule (unsigned wins at equal width). Run `python tests/run_tests.py` from the repository root to reproduce the tests; on Windows it executes the actual PE files, on Linux AMD64 it uses the included harness. See `TEST_RESULTS.txt` and `WINDOWS_TEST_RESULTS.txt` for the recorded runs.
+
+## Sample Citu Programs
+
+Three sample programs in `samples/` demonstrate the language features. Each one
+was compiled through the complete pipeline (lexer, parser, semantic analyzer,
+all four TAC generators, `exegen` and `linker`) with 0 semantic errors and 0
+warnings, and the executable output was checked by hand against the expected
+values below.
+
+### Sample 1: Basics and control flow (`samples/sample1_basics.citu`)
+
+Demonstrates `int32`, `int16`, `uint16` and `char` variables, `medalo`
+initialization and assignment, arithmetic (`+ - * / %`), relational
+operators, `jabtak` loops, `agar`/`warna`, `nikal` (break) and `likho`.
+
+```text
+int32 i medalo 1;
+int32 sum medalo 0;
+int32 evens medalo 0;
+uint16 big medalo 60000;
+int16 neg medalo -25;
+char grade medalo 'A';
+jabtak (i < 11) shro
+ sum medalo sum + i;
+ agar (i % 2 = 0) shro
+  evens medalo evens + 1;
+ khatam
+ i medalo i + 1;
+khatam
+likho(sum);
+likho(evens);
+agar (sum > 50) shro
+ likho(1);
+warna
+ likho(0);
+khatam
+int32 n medalo 0;
+jabtak (n < 100) shro
+ n medalo n + 7;
+ agar (n > 30) shro
+  nikal;
+ khatam
+khatam
+likho(n);
+likho(big);
+likho(neg);
+likho(grade);
+likho((sum - 5) * 2 + 10 / 3);
+```
+
+Expected output: `55`, `5`, `1`, `35`, `60000`, `-25`, `A`, `103`
+(sum 1..10 = 55; 5 even numbers; 55 > 50 prints 1; the loop breaks at 35;
+then `60000`, `-25`, `A` and `(55-5)*2 + 10/3 = 103`).
+
+### Sample 2: Functions and recursion (`samples/sample2_functions.citu`)
+
+Demonstrates `kaam` functions with return types, a `khali` (void) function,
+parameters, `wapas`, recursion (`fact`, `fib`), a loop inside a function
+(`gcd`), `agar`/`warna` with returns, and nested calls.
+
+```text
+kaam khali banner() shro
+ likho(777);
+khatam
+kaam int32 square(int32 x) shro
+ wapas x * x;
+khatam
+kaam int32 fact(int32 n) shro
+ agar (n < 2) shro
+  wapas 1;
+ khatam
+ wapas n * fact(n - 1);
+khatam
+kaam int32 fib(int32 n) shro
+ agar (n < 2) shro
+  wapas n;
+ khatam
+ wapas fib(n - 1) + fib(n - 2);
+khatam
+kaam int32 gcd(int32 a, int32 b) shro
+ int32 t medalo 0;
+ jabtak (b > 0) shro
+  t medalo a % b;
+  a medalo b;
+  b medalo t;
+ khatam
+ wapas a;
+khatam
+kaam int32 maxof(int32 a, int32 b) shro
+ agar (a > b) shro
+  wapas a;
+ warna
+  wapas b;
+ khatam
+khatam
+banner();
+likho(square(12));
+likho(fact(6));
+likho(fib(10));
+likho(gcd(84, 36));
+likho(maxof(square(3), fact(3)));
+```
+
+Expected output: `777`, `144`, `720`, `55`, `12`, `9`
+(banner, 12², 6!, fib(10), gcd(84,36), and max(9, 6)).
+
+### Sample 3: Arrays, structures and input (`samples/sample3_arrays_structs_io.citu`)
+
+Demonstrates a `dhancha` structure with `int32` and `char` members, an
+`int32` array, `parho` input into array elements, member assignment and
+access, and reading an array backwards. Input: `40 90 65 75 80`.
+
+```text
+dhancha Student shro
+ int32 id;
+ int32 marks;
+ char grade;
+khatam
+int32 data[5];
+int32 i medalo 0;
+int32 total medalo 0;
+int32 best medalo 0;
+dhancha Student s;
+jabtak (i < 5) shro
+ parho(data[i]);
+ total medalo total + data[i];
+ agar (data[i] > best) shro
+  best medalo data[i];
+ khatam
+ i medalo i + 1;
+khatam
+s.id medalo 101;
+s.marks medalo total / 5;
+agar (s.marks > 59) shro
+ s.grade medalo 'P';
+warna
+ s.grade medalo 'F';
+khatam
+likho(total);
+likho(best);
+likho(s.id);
+likho(s.marks);
+likho(s.grade);
+i medalo 4;
+jabtak (i > 0 - 1) shro
+ likho(data[i]);
+ i medalo i - 1;
+khatam
+```
+
+Expected output: `350`, `90`, `101`, `70`, `P`, `80`, `75`, `65`, `90`, `40`
+(total 350, best 90, id 101, average 70, grade `P`, then the array in
+reverse order).
+
+Notes on the language learned from these samples: declarations are not
+allowed inside `jabtak` or `agar` blocks, equality is written `=` inside
+conditions, and `warna` shares the closing `khatam` of its `agar`.
+
+### Running the samples
+
+```sh
+cp samples/sample1_basics.citu prog.citu
+./lexer prog.citu && ./parser prog.tok && ./semantic prog.ast
+./exegen prog.ast && ./linker prog.cobj && ./prog.exe     # on Windows
+```
+
+For sample 3, supply the input from `samples/sample3_arrays_structs_io.in`.
+
 ## Generated Files
 
 | File | Description |
@@ -938,6 +1294,8 @@ exhaustive semantic equivalence validation for all possible programs.
 | `prog.opt.tac` | Slightly optimized three-address code generated by Code Gen 2 |
 | `prog.opt1.tac` | Locally optimized three-address code generated by Optimizer 1 |
 | `prog.opt2.tac` | Further optimized three-address code generated by Optimizer 2 |
+| `prog.cobj` | Custom relocatable object (code, data, symbols, relocations) written by exegen |
+| `prog.exe` | Windows AMD64 PE32+ console executable written by the linker |
 
 Each optimization level produces a separate output file so that the
 generated instructions can be compared without overwriting previous
@@ -959,8 +1317,10 @@ handled by the corresponding compiler components.
 
 ## Current Limitations
 
-- The compiler currently generates three-address intermediate code
-  rather than executable machine code.
+- Native code is generated only for integer and character programs
+  (see Phase 6 limitations); `real` programs are rejected by exegen.
+- The linker handles one custom `.cobj` object and targets Windows
+  AMD64 only; it is not a general COFF linker.
 - Arithmetic optimization is conservatively restricted to supported
   int32 operations.
 - Optimizer 1 performs local optimization rather than full global
@@ -978,8 +1338,8 @@ handled by the corresponding compiler components.
 
 ## Conclusion
 
-The Citu Compiler implements the major front-end and intermediate
-code generation phases of a compiler.
+The Citu Compiler implements the major front-end, intermediate code
+generation, optimization and native back-end phases of a compiler.
 
 Phase 4 introduces three-address code generation and basic optimization
 techniques, including constant folding, algebraic simplification,
@@ -998,3 +1358,14 @@ dead temporary assignment elimination and repeated optimization passes.
 The separate output files allow direct comparison between unoptimized,
 slightly optimized and further optimized intermediate code while
 preserving the existing compiler implementation.
+
+Phase 6 completes the pipeline by translating the optimized typed
+quadruples into AMD64 machine code and linking it into a Windows PE32+
+executable without any external assembler or linker. The native backend
+supports integer and character programs; `real` support is future work.
+
+### Phase 6 portability and output cleanup
+
+Symbol and relocation records are buffered in memory (up to 16 MiB); no `tmpfile()` or drive-root temporary file is needed. At startup exegen removes the matching old `.exe` and `.cobj` before reading semantic input; removal errors other than a missing file stop compilation. The regression runner seeds stale outputs and checks their removal, including on rejected programs. Always stop on a nonzero exit status.
+
+Native Windows AMD64 verification passed on 2026-12-14 (student-provided terminal output): all nine compiler components built with strict warnings, all 11 tests passed, and the runner exited with status 0. Environment: Python 3.11.9 and MSYS2 UCRT64 GCC 16.2.0 (Rev7). Reproduce from the repository root using `python tests/run_tests.py`. The Linux harness and Windows regression suite are smoke tests, not a full semantic equivalence proof.
