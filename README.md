@@ -2,90 +2,74 @@
 
 CS426 Compiler Construction. Student ID: Bscs23168. Name: Mihab Khan.
 
-This repository contains the lexer, parser, semantic analyzer, intermediate code generator and slightly optimized intermediate code generator. The language and file formats are specified in [doc/Citu_Compiler_Documentation.md](doc/Citu_Compiler_Documentation.md).
+Citu is a C99 compiler for a Roman Urdu programming language. See [compiler documentation](docs/Citu_Compiler_Documentation.md).
 
-## Compiler Phases
+## Compiler phases
 
-- Phase 1: Lexical Analysis
-- Phase 2: Syntax Analysis
-- Phase 3: Semantic Analysis
-- Phase 4 (Part 1): Code Gen 1 — Intermediate Code Generation
-- Phase 4 (Part 2): Code Gen 2 — Slightly Optimized Intermediate Code Generation
+1. Lexical analysis
+2. Syntax analysis
+3. Semantic analysis
+4. Intermediate code generation and slightly optimized code generation
+5. Local data-flow optimization and control-flow/dead temporary optimization
+6. Native executable generation and custom linking (integer/character backend)
 
-## Build
+## Build (Windows PowerShell, GCC)
 
-```sh
-gcc -std=c99 -Wall -o lexer src/lexer.c
-gcc -std=c99 -Wall -o parser src/parser.c
-gcc -std=c99 -Wall -o semantic src/semantic.c
-gcc -std=c99 -Wall -o icg src/icg.c
-gcc -std=c99 -Wall -o icg_opt src/icg_opt.c
+```powershell
+gcc -std=c99 -Wall -o lexer.exe docs/Lexer.c
+gcc -std=c99 -Wall -o parser.exe docs/Parser.c
+gcc -std=c99 -Wall -o semantic.exe docs/semantic.c
+gcc -std=c99 -Wall -o icg.exe docs/icg.c
+gcc -std=c99 -Wall -o icg_opt.exe docs/icg_opt.c
+gcc -std=c99 -Wall -Wextra -o optimizer1.exe docs/optimizer1.c
+gcc -std=c99 -Wall -Wextra -o optimizer2.exe docs/optimizer2.c
+gcc -std=c99 -Wall -Wextra -o exegen.exe docs/exegen.c
+gcc -std=c99 -Wall -Wextra -o linker.exe docs/linker.c
 ```
 
 ## Run
 
-```sh
-./lexer prog.citu     # reads prog.citu, writes prog.tok
-./parser prog.tok     # reads prog.tok, writes prog.ast
-./semantic prog.ast   # reads prog.ast, writes prog.sym
-./icg prog.ast        # reads prog.ast and prog.sym, writes prog.tac
-./icg_opt prog.ast    # reads prog.ast and prog.sym, writes prog.opt.tac
+```powershell
+.\lexer.exe prog.citu
+.\parser.exe prog.tok
+.\semantic.exe prog.ast
+.\icg.exe prog.ast
+.\icg_opt.exe prog.ast
+.\optimizer1.exe prog.ast
+.\optimizer2.exe prog.ast
+.\exegen.exe prog.ast
+.\linker.exe prog.cobj
+.\prog.exe
 ```
 
-## Code Gen 1 — Intermediate Code Generation
+Stop after any nonzero exit status. The intermediate generators independently consume AST and symbol files. Phase 6 internally regenerates and optimizes typed quadruples; it does not parse `.opt2.tac`.
 
-The intermediate code generator converts the abstract syntax tree into three-address code (TAC) using quadruples, temporary variables and labels.
-
-It supports arithmetic expressions, assignments, conditional statements, loops, functions, arrays, structures and input/output operations.
-
-Output file: `prog.tac`
-
-## Code Gen 2 — Slightly Optimized
-
-The optimized intermediate code generator extends Code Gen 1 by applying a lightweight optimization pass to the generated quadruples before writing the final three-address code.
-
-The implemented optimization techniques include:
-
-- **Constant folding:** Evaluates constant arithmetic expressions during compilation.
-- **Algebraic simplification:** Simplifies arithmetic expressions involving identity elements.
-- **Redundant assignment elimination:** Removes unnecessary self-assignments.
-- **Redundant jump elimination:** Removes unconditional jumps targeting the immediately following label.
-
-Arithmetic optimizations are restricted to supported int32 operands. Operations involving integer overflow or division by zero are not folded.
-
-The optimized generator also reports the instruction counts before and after optimization.
-
-The original intermediate code generator remains unchanged, allowing comparison between unoptimized and optimized three-address code.
-
-Output file: `prog.opt.tac`
-
-### Optimization Examples
-
-| Unoptimized TAC | Optimized TAC |
-|---|---|
-| `t1 = 5 + 3` | `t1 = 8` |
-| `t2 = 4 * 2` | `t2 = 8` |
-| `t3 = a + 0` | `t3 = a` |
-| `t4 = a - 0` | `t4 = a` |
-| `t5 = a * 1` | `t5 = a` |
-| `t6 = a / 1` | `t6 = a` |
-| `t7 = 0 + a` | `t7 = a` |
-| `t8 = 1 * a` | `t8 = a` |
-| `a = a` | Removed |
-
-## Generated Files
+## Generated files
 
 | File | Description |
 |---|---|
-| `prog.citu` | Citu source program |
-| `prog.tok` | Token stream |
-| `prog.ast` | Abstract syntax tree |
-| `prog.sym` | Symbol table and semantic diagnostics |
-| `prog.tac` | Unoptimized three-address code |
-| `prog.opt.tac` | Optimized three-address code |
+| `.tok` | Token stream |
+| `.ast` | Abstract syntax tree |
+| `.sym` | Symbol table and semantic diagnostics |
+| `.tac` | Original intermediate code |
+| `.opt.tac` | Slightly optimized intermediate code |
+| `.opt1.tac` | Local optimization output |
+| `.opt2.tac` | Control-flow and dead temporary optimization output |
+| `.cobj` | Custom relocatable native object |
+| `.exe` | Windows AMD64 PE32+ executable |
 
-## Error Handling
+## Phase 6
 
-Lexical and syntax errors are printed with their line and column numbers. Semantic errors and warnings are printed with their line numbers, and are also listed at the end of `prog.sym`.
+The native backend emits AMD64 instructions and relocation records. The linker resolves code labels, data addresses and imports, then writes DOS, COFF, PE32+ and section headers, plus `.text`, `.data` and `.idata` sections. Console I/O and process termination use Windows `msvcrt.dll` imports (`printf`, `scanf`, `exit`). No external assembler or linker is invoked for Citu programs.
 
-Both intermediate code generators only run when `prog.sym` reports no semantic errors.
+Supported: integer and character scalar operations, control flow, integer/character arrays and structure members, functions with up to eight parameters, and console I/O. Real operations and local/global shadowing are rejected. Stack frames are limited to 4096 bytes. No runtime array bounds checks, structured exception handling/unwind metadata, multi-object linking or ASLR support. Division by zero and signed 32-bit division overflow terminate with exit status 3. Real structure members are rejected. Temporary slots are allocated per function/main region. This is an educational single-object linker, not a general COFF linker.
+
+## Tests
+
+Run `python tests/run_tests.py` with Python 3 and GCC. The runner builds all nine components with strict warnings and tests in isolated temporary directories. On Windows AMD64 it executes the generated executables directly; on Linux AMD64 it uses the included PE section harness with substituted CRT imports. Expected output and input files are in `tests/`. See `TEST_RESULTS.txt` for Linux and native Windows results and `WINDOWS_TEST_RESULTS.txt` for the Windows runner output.
+
+### Phase 6 portability and output cleanup
+
+Symbol and relocation records are buffered in memory (up to 16 MiB); no `tmpfile()` or drive-root temporary file is needed. At startup exegen removes the matching old `.exe` and `.cobj` before reading semantic input; removal errors other than a missing file stop compilation. The regression runner seeds stale outputs and checks their removal, including on rejected programs. Always stop on a nonzero exit status.
+
+Native Windows AMD64 verification passed on 2026-12-14 (student-provided terminal output): all nine compiler components built with strict warnings, all 11 tests passed, and the runner exited with status 0. Environment: Python 3.11.9 and MSYS2 UCRT64 GCC 16.2.0 (Rev7). Reproduce from the repository root using `python tests/run_tests.py`. The Linux harness and Windows regression suite are smoke tests, not a full semantic equivalence proof.
