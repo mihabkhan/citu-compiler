@@ -1,0 +1,47 @@
+All nine compiler components: strict build PASS
+Execution mode: Linux AMD64 PE section harness (not Windows loader)
+basic: PASS (exit 0, output '20\n81\n')
+divoverflow: PASS (exit 3, output '')
+divzero: PASS (exit 3, output '')
+features: PASS (exit 0, output '12\nA\n')
+input: PASS (exit 0, output '14\n')
+mixed: PASS (exit 0, output '1\n')
+real_member: rejection and stale output cleanup PASS
+regression: PASS (exit 0, output '42\n120\n34\n-12\n60000\n3\n19\n')
+unsupported_real: rejection and stale output cleanup PASS
+duplicate: linker rejection PASS
+unresolved: linker rejection PASS
+All 11 test cases PASS; stale output cleanup verified
+
+Prior PE inspection (linker unchanged):
+
+
+/tmp/citu6/prog.exe:     file format pei-x86-64
+architecture: i386:x86-64, flags 0x0000012e:
+EXEC_P, HAS_LINENO, HAS_DEBUG, HAS_LOCALS, D_PAGED
+start address 0x0000000140001000
+
+	DLL Name: msvcrt.dll
+	00003048  <none>  0000  printf
+	00003050  <none>  0000  scanf
+	00003058  <none>  0000  exit
+Native Windows loader: PASS (student-reported run, 2026-12-14).
+
+Native Windows verification (student-provided terminal output, 2026-12-14)
+Environment: Windows AMD64; Python 3.11.9; MSYS2 UCRT64 GCC 16.2.0 (Rev7).
+
+All nine compiler components: strict build PASS
+Execution mode: native Windows
+basic: PASS (exit 0, output '20\n81\n')
+divoverflow: PASS (exit 3, output '')
+divzero: PASS (exit 3, output '')
+features: PASS (exit 0, output '12\nA\n')
+input: PASS (exit 0, output '14\n')
+mixed: PASS (exit 0, output '1\n')
+real_member: rejection and stale output cleanup PASS
+regression: PASS (exit 0, output '42\n120\n34\n-12\n60000\n3\n19\n')
+unsupported_real: rejection and stale output cleanup PASS
+duplicate: linker rejection PASS
+unresolved: linker rejection PASS
+All 11 test cases PASS; stale output cleanup verified
+Test exit code: 0
