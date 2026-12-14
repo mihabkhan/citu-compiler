@@ -1,0 +1,30 @@
+kaam khali L1() shro
+ likho(42);
+khatam
+kaam int32 fact(int32 n) shro
+ agar (n < 2) shro
+  wapas 1;
+ khatam
+ wapas n * fact(n - 1);
+khatam
+kaam int32 sum8(int32 a, int32 b, int32 c, int32 d, int32 e, int32 f, int32 g, int32 h) shro
+ wapas a+b+c+d+e+f+g+h;
+khatam
+L1();
+likho(fact(5));
+likho(sum8(1,2,3,4,5,6,7,fact(3)));
+int16 x medalo -12;
+uint16 y medalo 60000;
+likho(x);
+likho(y);
+int32 i medalo 0;
+jabtak (i < 10) shro
+ i medalo i+1;
+ agar (i = 3) shro
+  nikal;
+ khatam
+khatam
+likho(i);
+int32 arr[2];
+parho(arr[1]);
+likho(arr[1]);

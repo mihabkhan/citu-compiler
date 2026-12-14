@@ -1,0 +1,4 @@
+int32 a medalo -2147483648;
+int32 b;
+parho(b);
+likho(a / b);

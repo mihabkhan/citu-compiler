@@ -1,0 +1,7 @@
+int32 a medalo -1;
+uint32 b medalo 1;
+agar (a > b) shro
+ likho(1);
+warna
+ likho(0);
+khatam

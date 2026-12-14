@@ -1,0 +1,3 @@
+int32 a;
+parho(a);
+likho(10 / a);

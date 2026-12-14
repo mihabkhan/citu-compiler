@@ -1,0 +1,20 @@
+kaam int32 twice(int32 x) shro
+ wapas x * 2;
+khatam
+dhancha Pair shro
+ int32 value;
+ char tag;
+khatam
+dhancha Pair p;
+int32 a[3];
+int32 i medalo 0;
+int32 total medalo 0;
+jabtak (i < 3) shro
+ a[i] medalo twice(i + 1);
+ total medalo total + a[i];
+ i medalo i + 1;
+khatam
+p.value medalo total;
+p.tag medalo 'A';
+likho(p.value);
+likho(p.tag);
